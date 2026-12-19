@@ -144,6 +144,37 @@ func TestLeadingHelpListsCommands(t *testing.T) {
 	}
 }
 
+// TestLeadingSharedFlagWithHelpExitsZero pins that a shared flag written before
+// --help does not turn a help request into a failure. The root command defined
+// no flags, so urfave parsed "--log-level debug" against the root, rejected it
+// as undefined, and exited 1 without ever reaching the help flag. The shared
+// flags are now attached to the root as well, so the flag parses and help runs.
+func TestLeadingSharedFlagWithHelpExitsZero(t *testing.T) {
+	for _, args := range [][]string{
+		{"--log-level", "debug", "--help"},
+		{"--config", "/nope.yaml", "--help"},
+		{"--log-format", "console", "--help"},
+	} {
+		var out, errb bytes.Buffer
+		if code := runMainWriters(args, &out, &errb); code != 0 {
+			t.Errorf("runMain(%v) = %d, want 0; stderr: %s", args, code, errb.String())
+		}
+		if !strings.Contains(out.String(), "COMMANDS:") {
+			t.Errorf("runMain(%v) did not list the commands; got %q", args, out.String())
+		}
+	}
+}
+
+// TestUnknownLeadingFlagStillFails pins that attaching the shared flags to the
+// root did not make the root accept arbitrary flags. An unknown leading flag is
+// still a usage error, not a silent help request.
+func TestUnknownLeadingFlagStillFails(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := runMainWriters([]string{"--bogus", "--help"}, &out, &errb); code != 1 {
+		t.Errorf("runMain(--bogus --help) = %d, want 1", code)
+	}
+}
+
 // TestEverySubcommandHonorsConfig pins that a broken config file fails the
 // same way on every subcommand. verify used to skip config entirely, so it
 // exited 0 while daemon exited 1 on the same file, and verify-chain read config

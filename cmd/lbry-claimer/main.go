@@ -160,12 +160,19 @@ func writer(cmd *cli.Command) io.Writer {
 // newApp builds the command tree. The streams are parameters so tests can
 // capture output; production passes os.Stdout and os.Stderr.
 func newApp(stdout, stderr io.Writer) *cli.Command {
+	// The shared flags are attached to the root as well as to each subcommand.
+	// urfave parses everything written before the subcommand against the root,
+	// which defines no flags, so "lbry-claimer --log-level debug --help" failed
+	// on the unknown flag and exited 1 instead of showing help. The root does
+	// not run these flags; splitCommand moves the subcommand to the front so a
+	// shared flag still reaches the command that reads it.
 	return &cli.Command{
 		Name:      appName,
 		Usage:     "read LBRY blocks and record their claim events",
 		UsageText: appName + " [command] [flags]",
 		Writer:    stdout,
 		ErrWriter: stderr,
+		Flags:     sharedFlags(),
 		Description: "lbry-claimer reads LBRY blocks from a source and records the claim\n" +
 			"events inside them. Each run covers one contiguous block range and\n" +
 			"writes it to its own directory: the block headers, the claim events,\n" +
