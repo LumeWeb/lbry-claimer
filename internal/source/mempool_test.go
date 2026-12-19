@@ -104,6 +104,53 @@ func TestGetGivesUpAfterAttempts(t *testing.T) {
 	}
 }
 
+// TestBlockHashAtRejectsNonHex checks that a body of the right length but not
+// hex is rejected. Without the hex check this body would be pasted into the
+// next request path, so a slash or a question mark would rewrite it.
+func TestBlockHashAtRejectsNonHex(t *testing.T) {
+	// 64 characters, but not hex.
+	bad := strings.Repeat("a", 31) + "/../../admin" + strings.Repeat("a", 21)
+	if len(bad) != 64 {
+		t.Fatalf("test body is %d characters, want 64", len(bad))
+	}
+
+	var paths []string
+	c, _ := newTestMempool(t, func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		_, _ = w.Write([]byte(bad))
+	}, 1)
+
+	if _, err := c.BlockHashAt(context.Background(), 145000); err == nil {
+		t.Fatal("expected an error for a non-hex block hash")
+	} else if !strings.Contains(err.Error(), "unexpected block hash") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Only the hash lookup ran; the tampered path was never requested.
+	if len(paths) != 1 {
+		t.Fatalf("paths = %v, want only the hash lookup", paths)
+	}
+}
+
+// TestGetTruncatesErrorBody checks that a large error page does not end up whole
+// in the error string, because that message is logged on every retry.
+func TestGetTruncatesErrorBody(t *testing.T) {
+	big := strings.Repeat("x", 1<<20)
+	c, _ := newTestMempool(t, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, big, http.StatusInternalServerError)
+	}, 1)
+
+	_, err := c.get(context.Background(), "/test")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(err.Error()) > 512 {
+		t.Fatalf("error is %d bytes, want a truncated message", len(err.Error()))
+	}
+	if !strings.Contains(err.Error(), "500") {
+		t.Fatalf("error should name the status: %v", err)
+	}
+}
+
 func TestTipHeight(t *testing.T) {
 	c, _ := newTestMempool(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/blocks/tip/height" {

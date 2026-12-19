@@ -1,7 +1,9 @@
 package source
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/avast/retry-go/v5"
+	"github.com/lbryio/lbcd/chaincfg/chainhash"
 )
 
 // Mempool is the small block-explorer surface this rebuild needs: tip height,
@@ -31,14 +34,19 @@ func NewMempool(baseURL string) *Mempool {
 	}
 }
 
+// maxErrorBody bounds how much of a response body is quoted in an error. A
+// gateway or proxy error page can be megabytes, and the message is logged on
+// every retry.
+const maxErrorBody = 256
+
 func (c *Mempool) TipHeight(ctx context.Context) (int64, error) {
 	body, err := c.get(ctx, "/api/blocks/tip/height")
 	if err != nil {
 		return 0, err
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(string(body)), 10, 64)
+	n, err := strconv.ParseInt(string(bytes.TrimSpace(body)), 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("parse tip height %q: %w", body, err)
+		return 0, fmt.Errorf("parse tip height %q: %w", quoteBody(body), err)
 	}
 	return n, nil
 }
@@ -48,9 +56,9 @@ func (c *Mempool) BlockHashAt(ctx context.Context, height int64) (string, error)
 	if err != nil {
 		return "", err
 	}
-	hash := strings.TrimSpace(string(body))
-	if len(hash) != 64 {
-		return "", fmt.Errorf("unexpected block hash %q at %d", hash, height)
+	hash := string(bytes.TrimSpace(body))
+	if !isBlockHash(hash) {
+		return "", fmt.Errorf("unexpected block hash %q at %d", quoteBody(body), height)
 	}
 	return hash, nil
 }
@@ -102,10 +110,30 @@ func (c *Mempool) get(ctx context.Context, path string) ([]byte, error) {
 		}
 		// Only rate limiting and server errors are worth retrying. A 404 or a
 		// malformed body will not fix itself.
-		err = fmt.Errorf("GET %s: %s: %s", path, resp.Status, strings.TrimSpace(string(body)))
+		err = fmt.Errorf("GET %s: %s: %s", path, resp.Status, quoteBody(body))
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
 			return nil, retry.Unrecoverable(err)
 		}
 		return nil, err
 	})
+}
+
+// isBlockHash reports whether s is a block hash: 32 bytes written in hex. The
+// hash is pasted into the next request path, so anything that is not hex would
+// rewrite that path.
+func isBlockHash(s string) bool {
+	if len(s) != 2*chainhash.HashSize {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// quoteBody returns a short prefix of a response body for an error message.
+func quoteBody(body []byte) string {
+	body = bytes.TrimSpace(body)
+	if len(body) > maxErrorBody {
+		return string(body[:maxErrorBody]) + "..."
+	}
+	return string(body)
 }
