@@ -34,9 +34,9 @@ func NewMempool(baseURL string) *Mempool {
 	}
 }
 
-// maxErrorBody bounds how much of a response body is quoted in an error. A
-// gateway or proxy error page can be megabytes, and the message is logged on
-// every retry.
+// maxErrorBody bounds how much of a response body is quoted in an error, and
+// therefore how much is read from a non-2xx body. A gateway or proxy error page
+// can be megabytes, and the message is logged on every retry.
 const maxErrorBody = 256
 
 func (c *Mempool) TipHeight(ctx context.Context) (int64, error) {
@@ -100,21 +100,31 @@ func (c *Mempool) get(ctx context.Context, path string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Branch on the status before reading the body. A non-2xx response is a
+		// gateway or proxy error page that can be megabytes, and only a short
+		// prefix of it belongs in the message. Reading the whole body first would
+		// allocate it on every retry and then discard almost all of it. The +1 lets
+		// quoteBody tell a truncated body from a complete one.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			prefix, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return nil, readErr
+			}
+			// Only rate limiting and server errors are worth retrying. A 404 or a
+			// malformed body will not fix itself.
+			err = fmt.Errorf("GET %s: %s: %q", path, resp.Status, quoteBody(prefix))
+			if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+				return nil, retry.Unrecoverable(err)
+			}
+			return nil, err
+		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return nil, readErr
 		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return body, nil
-		}
-		// Only rate limiting and server errors are worth retrying. A 404 or a
-		// malformed body will not fix itself.
-		err = fmt.Errorf("GET %s: %s: %q", path, resp.Status, quoteBody(body))
-		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
-			return nil, retry.Unrecoverable(err)
-		}
-		return nil, err
+		return body, nil
 	})
 }
 
