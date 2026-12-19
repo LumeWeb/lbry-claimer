@@ -1,0 +1,17 @@
+# Build and run output.
+/data/
+/bin/
+*.jsonl
+*.bin
+
+# Test fixtures are tracked on purpose. Without these exceptions the rules
+# above would drop every block file the scanner is tested against, and the
+# golden event log the scan test compares against.
+!internal/chain/testdata/*.bin
+!internal/source/testdata/blocks/*.bin
+!internal/source/testdata/spends/*.bin
+!internal/scan/events-145000-145010.jsonl
+!internal/scan/events-145151-145161.jsonl
+
+# Local agent state.
+/.pi/
