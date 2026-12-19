@@ -68,7 +68,7 @@ func (c *Mempool) RawBlockAt(ctx context.Context, height int64) ([]byte, string,
 	if err != nil {
 		return nil, "", err
 	}
-	raw, err := c.get(ctx, "/api/block/"+hash+"/raw")
+	raw, err := c.get(ctx, fmt.Sprintf("/api/block/%s/raw", hash))
 	if err != nil {
 		return nil, "", err
 	}
