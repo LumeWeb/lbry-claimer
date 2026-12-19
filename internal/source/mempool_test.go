@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -114,9 +115,12 @@ func TestBlockHashAtRejectsNonHex(t *testing.T) {
 		t.Fatalf("test body is %d characters, want 64", len(bad))
 	}
 
+	var mu sync.Mutex
 	var paths []string
 	c, _ := newTestMempool(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		paths = append(paths, r.URL.Path)
+		mu.Unlock()
 		_, _ = w.Write([]byte(bad))
 	}, 1)
 
@@ -126,8 +130,29 @@ func TestBlockHashAtRejectsNonHex(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// Only the hash lookup ran; the tampered path was never requested.
-	if len(paths) != 1 {
-		t.Fatalf("paths = %v, want only the hash lookup", paths)
+	mu.Lock()
+	got := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("paths = %v, want only the hash lookup", got)
+	}
+}
+
+// TestGetQuotesErrorBody checks that control characters in a response body do
+// not survive into the error string. The error is printed raw to stderr and
+// logged, so a body carrying CRLF would otherwise forge extra lines.
+func TestGetQuotesErrorBody(t *testing.T) {
+	c, _ := newTestMempool(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("first\r\nFAKE LOG LINE"))
+	}, 1)
+
+	_, err := c.get(context.Background(), "/test")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.ContainsAny(err.Error(), "\r\n") {
+		t.Fatalf("error contains a raw newline: %q", err.Error())
 	}
 }
 

@@ -110,7 +110,7 @@ func (c *Mempool) get(ctx context.Context, path string) ([]byte, error) {
 		}
 		// Only rate limiting and server errors are worth retrying. A 404 or a
 		// malformed body will not fix itself.
-		err = fmt.Errorf("GET %s: %s: %s", path, resp.Status, quoteBody(body))
+		err = fmt.Errorf("GET %s: %s: %q", path, resp.Status, quoteBody(body))
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
 			return nil, retry.Unrecoverable(err)
 		}
