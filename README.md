@@ -1,0 +1,147 @@
+# lbry-claimer
+
+`lbry-claimer` streams raw LBRY blocks, extracts the claim events, and writes them to
+disk as ranges that verify against the block headers.
+
+The point is to build the index without keeping the chain. Every block is
+fetched, used, and dropped; nothing holds the full chain in memory or on disk.
+One loop does the work: fetch a range of blocks, parse the headers and claim
+outputs, resolve claim spends inside the range, write a deterministic artifact,
+then read that artifact back and check it against the headers.
+
+This is an experiment. It has no releases, and the on-disk format is not settled.
+
+## Build and run
+
+    go build -o lbry-claimer ./cmd/lbry-claimer
+    ./lbry-claimer
+
+The daemon starts at genesis, follows the tip, writes one range at a time, and stops
+cleanly on SIGINT or SIGTERM.
+
+`daemon` is the default command. `scan`, `verify`, and `verify-chain` exist for
+one-off runs. Shared flags work before or after the subcommand.
+
+To try it without the network, point the source at the bundled fixture:
+
+```yaml
+source:
+  type: fixture
+  dir: internal/source/testdata/blocks
+scan:
+  out_dir: /tmp/fxout
+  depth: 11
+```
+
+    lbry-claimer scan --config /tmp/fx.yaml --from 145000 --to 145010
+    lbry-claimer verify-chain --dir /tmp/fxout
+
+That fixture window holds 11 headers, 15 events, and 15 proofs.
+
+## Configuration
+
+Layering is defaults, then an optional YAML file, then environment overrides.
+Unknown keys are rejected.
+
+| key | default | meaning |
+|---|---|---|
+| `source.type` | `mempool` | `mempool` or `fixture` |
+| `source.base_url` | `https://mempool.lbry.org` | LBRY explorer endpoint |
+| `source.dir` | — | fixture directory, required when the type is `fixture` |
+| `source.retries` | 4 | retries per request |
+| `scan.start` | unset | height to begin from. Unset begins at genesis on a cold run and resumes above the last verified range on a warm one |
+| `scan.depth` | 100 | blocks in one range directory |
+| `scan.poll` | 30 | seconds between ranges |
+| `scan.out_dir` | `data` | where the ranges live |
+| `scan.verify` | true | re-read and check each range the daemon writes |
+| `scan.floor` | unset | height this run started from, checked by `verify-chain --floor` |
+
+Environment overrides use the `LBRY_SCAN_` prefix, with `__` for nesting:
+
+    LBRY_SCAN_LOGGING__LEVEL=debug LBRY_SCAN_SCAN__DEPTH=500 ./lbry-claimer
+
+## What a range holds
+
+Each range is a directory named `%08d-%08d` under `scan.out_dir`, holding four
+files. The daemon and the one-off `scan` both write through `scan.RangeDir`,
+because `verify-chain` reads the heights back out of the directory name.
+
+- `headers.bin` — one 112-byte header per block, concatenated in height order
+  with no separators. Position *i* is height `from + i`, so no height is stored.
+  Every field the parser needs is recoverable from those bytes.
+- `events.jsonl` — one claim or spend event per line, in block order.
+- `txproofs.jsonl` — one merkle proof and raw transaction per event transaction.
+  A transaction behind several events is stored once.
+- `manifest.json` — format, range, previous block hash, tip hash, counts, header
+  root, event root, and proof count. Written last, after the data files.
+
+Two roots commit to the content. The header root is SHA-256 over a domain
+separator and the raw header bytes. The event root is SHA-256 over a domain
+separator and the exact event lines, newline included. The domain separators
+differ, so a header root can never be mistaken for an event root.
+
+`prev_hash` is the hash of the block before the range, taken from the first
+header. It is what links one range to the next without parsing every header
+file.
+
+## What verification checks
+
+`verify` re-reads one range and checks it against itself:
+
+- the header count, header root, and tip hash match the manifest;
+- every header parses, links to its predecessor, passes proof of work, and
+  clears difficulty where the range holds two predecessors;
+- the manifest's `prev_hash` matches the first header, so a manifest cannot
+  claim a predecessor its headers do not have;
+- event heights fall inside the range and never decrease, and the event root
+  matches;
+- every proof's raw transaction hashes to its transaction ID, and its merkle
+  branch recomputes to the header's merkle root;
+- every claim event matches the claim output in its raw transaction.
+
+`verify-chain` checks a whole output directory. It verifies each range on its
+own, then checks that the ranges are contiguous and that each `prev_hash` equals
+the previous range's tip hash. A deleted or gapped directory fails here even
+though every surviving range still verifies.
+
+## What it does not prove
+
+Contiguity is not completeness. `verify-chain` proves the ranges on disk follow
+one another, but nothing on disk lies below the first range, so a directory that
+starts at height 145000 walks cleanly and is still not the chain from genesis.
+`--floor` narrows that gap to a height someone wrote down and meant. Only a run
+from genesis closes it.
+
+The proof file is not covered by a root hash. The manifest carries a proof count
+and every proof is checked individually, but nothing commits to the set as a
+whole.
+
+Claim values are digested, not stored. An event carries `value_len` and
+`value_sha256`; the metadata itself is never decoded. A name or content view
+built later needs that metadata back.
+
+A spend of a claim created before the range produces no event at all rather than
+an error. That is why `scan --from` refuses a height above 1 unless a verified
+range ends at `from - 1`: the spend index starts empty, and the spend would
+quietly vanish from the event log.
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | success, or help was requested |
+| 1 | config, source, or verification failure |
+| 2 | unknown command, or a required flag missing |
+
+## Layout
+
+    cmd/lbry-claimer   the CLI
+    internal/chain     header parsing, claim extraction, proof of work, difficulty
+    internal/claim     claim script parsing and the spend index
+    internal/config    typed configuration and layered loading
+    internal/daemon    the loop
+    internal/logging   zap
+    internal/scan      the output contract, roots, proofs, and verifier
+    internal/source    the mempool client and the fixture reader
+
+See `AGENTS.md` for how to build, test, and work in this repository.

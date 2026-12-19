@@ -1,0 +1,367 @@
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"go.lumeweb.com/lbry-claimer/internal/config"
+	"go.lumeweb.com/lbry-claimer/internal/logging"
+	"go.lumeweb.com/lbry-claimer/internal/scan"
+	"go.uber.org/zap"
+)
+
+func fixtureConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Source.Type = "fixture"
+	cfg.Source.Dir = "../source/testdata/blocks"
+	cfg.Scan.Start = 145000
+	cfg.Scan.Depth = 4
+	cfg.Scan.Poll = 1
+	cfg.Scan.OutDir = t.TempDir()
+	cfg.Scan.Verify = true
+	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
+	return cfg
+}
+
+func TestRunWritesVerifiedRanges(t *testing.T) {
+	cfg := fixtureConfig(t)
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
+
+	// The fixture tip is 145010, so ranges finish quickly and the loop then
+	// idles. Wait until the tip is reached, then cancel and require a clean stop.
+	// Reaching the tip is not enough to prove a resume: with Depth 4 and a
+	// fixture tip of 145010, a cold start would also reach it by scanning only
+	// 145007..145010. Requiring the range that begins at last+1 pins the resume.
+	want := scan.RangeDirName(145004, 145007)
+
+	deadline := time.After(15 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.OutDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.OutDir) >= 145010 {
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon stopped before the tip: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("daemon did not reach the fixture tip")
+		}
+	}
+}
+
+func TestRunResumesFromLastRange(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Scan.Start = -1
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-write one verified range so resume has something to read.
+	res, err := scan.New(src).Scan(context.Background(), 145000, 145003)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// RangeDir builds the name. Hardcoding it here used nine digits per height
+	// and produced a directory VerifiedRanges skips, so this test never resumed
+	// from anything: it silently fell through to the cold-start path and scanned
+	// only the tail of the fixture.
+	dir := scan.RangeDir(cfg.Scan.OutDir, 145000, 145003)
+	if _, err := scan.Write(dir, res); err != nil {
+		t.Fatal(err)
+	}
+	if got := scan.RangeDirName(145000, 145003); got != "00145000-00145003" {
+		t.Fatalf("RangeDirName = %q", got)
+	}
+
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
+
+	// Reaching the tip is not enough to prove a resume: with Depth 4 and a
+	// fixture tip of 145010, a cold start would also reach it by scanning only
+	// 145007..145010. Requiring the range that begins at last+1 pins the resume.
+	want := scan.RangeDirName(145004, 145007)
+
+	deadline := time.After(15 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.OutDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.OutDir) >= 145010 {
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon stopped before the tip: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("daemon did not reach the fixture tip after resume")
+		}
+	}
+}
+
+func highestVerified(t *testing.T, dir string) int64 {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return -1
+	}
+	var last int64 = -1
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		var from, to int64
+		if _, err := fmt.Sscanf(e.Name(), "%08d-%08d", &from, &to); err != nil {
+			continue
+		}
+		if _, err := scan.Verify(filepath.Join(dir, e.Name())); err != nil {
+			continue
+		}
+		if to > last {
+			last = to
+		}
+	}
+	return last
+}
+
+func TestSourceFixture(t *testing.T) {
+	cfg := fixtureConfig(t)
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := src.TipHeight(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tip != 145010 {
+		t.Fatalf("tip = %d", tip)
+	}
+}
+
+func TestSourceRejectsUnknown(t *testing.T) {
+	cfg := config.Default()
+	cfg.Source.Type = "nope"
+	if _, err := Source(cfg); err == nil {
+		t.Fatal("expected unsupported source error")
+	}
+}
+
+// TestRunRefusesMidHistoryStart checks the daemon will not begin at a height
+// where the spend state for earlier claims is missing. Without the guard those
+// spends vanish from the event log instead of failing.
+func TestRunRefusesMidHistoryStart(t *testing.T) {
+	cfg := config.Default()
+	cfg.Source.Type = "mempool"
+	cfg.Source.BaseURL = "http://127.0.0.1:1"
+	cfg.Scan.Start = 145000
+	cfg.Scan.OutDir = t.TempDir()
+	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
+
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = New(cfg, lv.Logger, src).Run(context.Background())
+	if err == nil {
+		t.Fatal("daemon accepted a mid-history start with no spend state")
+	}
+	if !strings.Contains(err.Error(), "claim spend state would be incomplete") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// TestRunAllowsFixtureStart confirms the guard does not break test sources.
+func TestRunAllowsFixtureStart(t *testing.T) {
+	cfg := fixtureConfig(t)
+	if err := scan.RequireStart(cfg.Scan.Start, -1, cfg.Source.Type == "fixture"); err != nil {
+		t.Fatalf("fixture start refused: %v", err)
+	}
+}
+
+// TestRunRefusesBrokenChain checks that the daemon refuses to extend output
+// that is not one continuous chain. VerifiedRanges skips directories that do
+// not verify, so without the chain walk a deleted middle range would let the
+// daemon resume above the gap and quietly produce a forked history.
+func TestRunRefusesBrokenChain(t *testing.T) {
+	cfg := config.Default()
+	cfg.Source.Type = "fixture"
+	cfg.Source.Dir = "../source/testdata/blocks"
+	cfg.Scan.OutDir = t.TempDir()
+	cfg.Scan.Poll = 1
+	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
+
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := New(cfg, lv.Logger, src)
+
+	// Lay down three contiguous ranges, then delete the middle one. Deleting
+	// the first would leave a single range, which is a chain by itself; the
+	// chain walk can only catch a hole between two surviving ranges.
+	for _, r := range [][2]int64{{145000, 145003}, {145004, 145007}, {145008, 145010}} {
+		res, err := scan.New(src).Scan(context.Background(), r[0], r[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := fmt.Sprintf("%08d-%08d", r[0], r[1])
+		if _, err := scan.Write(filepath.Join(cfg.Scan.OutDir, name), res); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(cfg.Scan.OutDir, "00145004-00145007")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = runner.Run(ctx)
+	if err == nil {
+		t.Fatal("daemon accepted output with a deleted middle range")
+	}
+	if !strings.Contains(err.Error(), "not a chain") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// TestRunRefusesChainBelowFloor checks the floor anchor at the daemon. Losing
+// the first range leaves the remainder contiguous, so the plain chain walk
+// passes and the daemon would resume from 145004 as though nothing were
+// missing. With scan.floor recorded at 145000 the daemon refuses instead.
+func TestRunRefusesChainBelowFloor(t *testing.T) {
+	cfg := config.Default()
+	cfg.Source.Type = "fixture"
+	cfg.Source.Dir = "../source/testdata/blocks"
+	cfg.Scan.OutDir = t.TempDir()
+	cfg.Scan.Poll = 1
+	cfg.Scan.Floor = 145000
+	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
+
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := New(cfg, lv.Logger, src)
+
+	for _, r := range [][2]int64{{145000, 145003}, {145004, 145007}, {145008, 145010}} {
+		res, err := scan.New(src).Scan(context.Background(), r[0], r[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := fmt.Sprintf("%08d-%08d", r[0], r[1])
+		if _, err := scan.Write(filepath.Join(cfg.Scan.OutDir, name), res); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(cfg.Scan.OutDir, "00145000-00145003")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = runner.Run(ctx)
+	if err == nil {
+		t.Fatal("daemon resumed above the recorded floor")
+	}
+	if !strings.Contains(err.Error(), "not a chain") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "above the recorded floor") {
+		t.Fatalf("error does not mention the floor: %v", err)
+	}
+}
+
+// TestColdStartBeginsAtGenesis checks that a run with no verified range and no
+// explicit start begins at genesis. The previous default computed tip-Depth+1,
+// which the spend guard refuses, so an empty output directory could not start
+// at all under the default configuration. The unreachable base URL proves the
+// cold path no longer needs the tip.
+func TestColdStartBeginsAtGenesis(t *testing.T) {
+	cfg := config.Default()
+	cfg.Source.Type = "mempool"
+	cfg.Source.BaseURL = "http://127.0.0.1:1"
+	cfg.Scan.Start = -1
+	cfg.Scan.OutDir = t.TempDir()
+
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := New(cfg, zap.NewNop(), src).startHeight(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("cold start refused: %v", err)
+	}
+	if got != 1 {
+		t.Fatalf("cold start = %d, want 1", got)
+	}
+}
+
+// TestAddressNamesTheEndpoint pins that the startup log says where the daemon
+// reads blocks from. Logging only the source type named the API style and not
+// the explorer, so the line never said which host was being queried.
+func TestAddressNamesTheEndpoint(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Type = ""
+	cfg.Source.BaseURL = "https://mempool.lbry.org"
+	if got := (&Runner{cfg: cfg}).address(); got != "https://mempool.lbry.org" {
+		t.Errorf("address() = %q, want the endpoint", got)
+	}
+	cfg.Source.Type = "fixture"
+	cfg.Source.Dir = "../source/testdata/blocks"
+	if got := (&Runner{cfg: cfg}).address(); got != cfg.Source.Dir {
+		t.Errorf("address() = %q, want the fixture directory", got)
+	}
+}

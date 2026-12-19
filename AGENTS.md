@@ -1,0 +1,117 @@
+# AGENTS.md
+
+How to work in this repository. Read this before changing code.
+
+## What this is
+
+`lbry-claimer` is a Go experiment that streams raw LBRY blocks and writes verifiable
+claim ranges. It is not a production archive and has no releases. The work lives
+on `vibe/claim-index-rebuild-1`, an orphan branch with no remote configured.
+
+`main` is not the working branch. It holds one commit and no Go files. Do not
+merge into it and do not treat it as a baseline.
+
+Two other branches exist as reference only and must not be merged:
+`design/v2-modular-index` and `vibe/claim-index-probe`.
+
+## Commands
+
+    gofmt -l .
+    go vet ./...
+    go test -count=1 ./...
+    go build -o lbry-claimer ./cmd/lbry-claimer
+
+`gofmt -l .` must print nothing. Run the whole gate before committing.
+
+## Verification
+
+Verification runs against the bundled fixtures and `httptest`. Never run against
+the live chain at scale, and keep runs short.
+
+Fixtures live in `internal/source/testdata/blocks` (heights 145000–145010) and
+`internal/source/testdata/spends` (145151–145161, taken from live chain data,
+four resolved spends). Fixtures are exempt from the mid-history guard because
+they are test-only.
+
+Running the daemon under `timeout` exits 124 when the kill lands. That is
+expected, not a failure.
+
+Check exit codes by running the built binary with output redirected, not by
+reading the code.
+
+## Git
+
+- Never push. No remote is configured.
+- Never `git add -A`. Name every path explicitly.
+- One commit per milestone.
+- Inspect a branch before checking it out or running anything destructive. Do
+  not assume what a branch contains.
+- A vibe guard is installed at `.git/opsis-vibe/guard.py`, with `post-commit`
+  and `pre-push` hooks. It has no `unprotect` command.
+
+## Conventions
+
+**Output.** Commands write through `writer(cmd)`, never `fmt.Printf`. Errors
+are printed by `runMainWriters`, which holds the stderr it was given. `appName`
+is the single source of the program name.
+
+**Flags.** Shared flags are defined once in `sharedFlags` and attached to every
+subcommand. Flags follow the subcommand name. Use `cmd.IsSet` to tell "flag not
+given" from "flag given as 0". Help flags are exempt from the daemon prepend.
+
+**Config.** Read the config before any conditional logic it feeds. Layering is
+defaults, then YAML, then environment, with `ErrorUnused: true`. There is no hot
+reload.
+
+**Directory naming.** `scan.RangeDir` and `scan.RangeDirName` are the only
+source of the range directory shape. Never build one by hand.
+
+**Structs.** Keep only fields something reads.
+
+**Commitment identities.** `scan.Format`, `headerDomain`, and `eventDomain` are
+written into every manifest and hashed into every root.
+`TestCommitmentIdentities` pins them. Changing one invalidates every range
+already written, so change it only with the user's approval. The same applies to
+the wire User-Agent.
+
+**CLI surface.** Renaming a flag, command, or default changes the surface. Ask
+first; do not do it unilaterally.
+
+**Defaults.** State them structurally with `DefaultText`, and use `HideDefault`
+where there is no default. Prose `(required)` stays.
+
+## Tests
+
+- Assert output, not only exit codes.
+- Never hardcode a naming scheme that production code owns. Use `scan.RangeDir`.
+- Make the test distinguish the path it claims to exercise.
+  `TestRunResumesFromLastRange` once "resumed" through the cold path because a
+  hardcoded directory name did not match what `RangeDirName` produced, so
+  `VerifiedRanges` found nothing and the daemon fell through to the cold branch.
+  It passed for the wrong reason.
+- A ported test passes in spirit. Document any adaptation.
+
+## Commits
+
+Verify the file before claiming a fix in a commit message. One commit claimed to
+fix a comment it had not touched, and a later commit had to correct it.
+
+## Not built, deliberately
+
+No workers, no checkpoint file beyond the verified ranges on disk, no claimtrie
+state, no publication, no signing, no sharding, no config reload, no metadata
+decoding, no DHT or swarm client.
+
+Each of these was cut on purpose. Add one only when a measurement or a consumer
+demands it, and say which.
+
+## Open decisions
+
+- **Genesis versus a floor anchor.** The cold run starts at genesis, which makes
+  the cost of a genesis fixture real: about 2.25M blocks.
+- **Startup cost.** The daemon re-verifies every range on disk at startup, which
+  is O(ranges) per start. An append-only verified-range index would fix it.
+- **Proof storage.** Roughly 1.6 KB per event transaction does not scale to the
+  whole chain.
+- **The `LBRY_SCAN_` environment prefix** still names the old program. Renaming
+  it is a surface change and needs approval.
