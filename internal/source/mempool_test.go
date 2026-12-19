@@ -249,9 +249,12 @@ func TestBlockHashAtShort(t *testing.T) {
 // covered together.
 func TestRawBlockAt(t *testing.T) {
 	hash := strings.Repeat("cd", 32)
+	var mu sync.Mutex
 	var paths []string
 	c, _ := newTestMempool(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		paths = append(paths, r.URL.Path)
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/api/block-height/7":
 			_, _ = w.Write([]byte(hash))
@@ -272,8 +275,11 @@ func TestRawBlockAt(t *testing.T) {
 	if string(raw) != "rawblock" {
 		t.Fatalf("raw = %q", raw)
 	}
-	if len(paths) != 2 {
-		t.Fatalf("paths = %v", paths)
+	mu.Lock()
+	got := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("paths = %v", got)
 	}
 }
 
