@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -173,6 +174,60 @@ func TestGetTruncatesErrorBody(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "500") {
 		t.Fatalf("error should name the status: %v", err)
+	}
+}
+
+// countingBody wraps a response body and counts the bytes read from it, so a
+// test can assert how much of a response the client actually pulled.
+type countingBody struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.n.Add(int64(n))
+	return n, err
+}
+
+// countingTransport wraps a RoundTripper and counts the response bytes read.
+type countingTransport struct {
+	base http.RoundTripper
+	n    *atomic.Int64
+}
+
+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = &countingBody{ReadCloser: resp.Body, n: t.n}
+	return resp, nil
+}
+
+// TestGetBoundsErrorBodyRead checks that a non-2xx response is not read whole.
+// The error message quotes only a short prefix, so the client must read only a
+// prefix too; otherwise a megabyte error page is allocated on every retry and
+// then thrown away. This is the read bound behind maxErrorBody.
+func TestGetBoundsErrorBodyRead(t *testing.T) {
+	big := strings.Repeat("x", 1<<20) // a 1 MiB error page
+	c, _ := newTestMempool(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(big))
+	}, 1)
+
+	var read atomic.Int64
+	base := c.HTTP.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	c.HTTP.Transport = &countingTransport{base: base, n: &read}
+
+	if _, err := c.get(context.Background(), "/test"); err == nil {
+		t.Fatal("expected an error from a 500 response")
+	}
+	if got := read.Load(); got > maxErrorBody+1 {
+		t.Fatalf("read %d bytes of a 1 MiB error body, want at most %d", got, maxErrorBody+1)
 	}
 }
 
