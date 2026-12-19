@@ -76,8 +76,8 @@ func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, erro
 		return nil, fmt.Errorf("block hash mismatch: got %s want %s", blockHash, expectHash)
 	}
 
-	root := MerkleRoot(block.Transactions)
-	if root != block.Header.MerkleRoot {
+	txids := txIDs(block.Transactions)
+	if root := merkleRootFromIDs(txids); root != block.Header.MerkleRoot {
 		return nil, fmt.Errorf("merkle root mismatch at %d: computed %s header %s",
 			height, root.String(), block.Header.MerkleRoot.String())
 	}
@@ -102,8 +102,8 @@ func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, erro
 	}
 	copy(info.Header[:], hdr.Bytes())
 
-	for _, tx := range block.Transactions {
-		txid := tx.TxHash()
+	for i, tx := range block.Transactions {
+		txid := txids[i]
 		for vin, in := range tx.TxIn {
 			info.Spends = append(info.Spends, Spend{
 				PrevOut:     in.PreviousOutPoint,
@@ -189,26 +189,39 @@ func DisplayID(id []byte) string {
 	return hex.EncodeToString(rev)
 }
 
+// txIDs hashes every transaction once. Callers that need both the merkle root
+// and the per-transaction ids share this, so TxHash is not computed twice.
+func txIDs(txs []*wire.MsgTx) []chainhash.Hash {
+	ids := make([]chainhash.Hash, len(txs))
+	for i, tx := range txs {
+		ids[i] = tx.TxHash()
+	}
+	return ids
+}
+
 // MerkleRoot computes the Bitcoin-style transaction merkle root over txids.
 // The root is in internal byte order, like chainhash.Hash.String() displays
 // reversed.
 func MerkleRoot(txs []*wire.MsgTx) chainhash.Hash {
-	if len(txs) == 0 {
+	return merkleRootFromIDs(txIDs(txs))
+}
+
+// merkleRootFromIDs folds a list of txids down to one root. An odd level
+// duplicates its last element, as Bitcoin does. The input is not modified.
+func merkleRootFromIDs(level []chainhash.Hash) chainhash.Hash {
+	if len(level) == 0 {
 		return chainhash.Hash{}
 	}
-	level := make([]chainhash.Hash, len(txs))
-	for i, tx := range txs {
-		level[i] = tx.TxHash()
-	}
 	for len(level) > 1 {
-		if len(level)%2 == 1 {
-			level = append(level, level[len(level)-1])
-		}
-		next := make([]chainhash.Hash, 0, len(level)/2)
+		next := make([]chainhash.Hash, 0, (len(level)+1)/2)
 		for i := 0; i < len(level); i += 2 {
+			other := i + 1
+			if other == len(level) {
+				other = i
+			}
 			var pair [64]byte
 			copy(pair[:32], level[i][:])
-			copy(pair[32:], level[i+1][:])
+			copy(pair[32:], level[other][:])
 			next = append(next, chainhash.DoubleHashH(pair[:]))
 		}
 		level = next

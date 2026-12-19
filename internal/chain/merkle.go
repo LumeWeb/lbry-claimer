@@ -9,7 +9,7 @@ import (
 	"github.com/lbryio/lbcd/wire"
 )
 
-// VerifyMerkleProof recomputes a tx merkle root from an Esplora-style proof.
+// VerifyMerkleProof recomputes a tx merkle root from an explorer merkle proof.
 // pos is the tx position, branch is display-order hex hashes. wantRootHex is
 // the header's MerkleRoot in display order.
 func VerifyMerkleProof(txid string, pos int, branch []string, wantRootHex string) error {
