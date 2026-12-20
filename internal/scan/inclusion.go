@@ -127,16 +127,27 @@ func verifyEventInclusion(events []chain.Event, blocks map[int64]BlockTxIDs) err
 			claims[outpoint{txid: ev.TxID, vout: ev.Vout}] = ev
 		}
 	}
+	// Build each block's ID set once and reuse it across the events at that
+	// height; scanning the list per event would be O(events x txs) per block.
+	sets := make(map[int64]map[string]struct{})
 	for i, ev := range events {
 		rec, ok := blocks[ev.Height]
 		if !ok {
 			return fmt.Errorf("event %d: no transaction ids recorded for height %d", i, ev.Height)
 		}
+		set, ok := sets[ev.Height]
+		if !ok {
+			set = make(map[string]struct{}, len(rec.TxIDs))
+			for _, id := range rec.TxIDs {
+				set[id] = struct{}{}
+			}
+			sets[ev.Height] = set
+		}
 		txid := ev.TxID
 		if ev.Op == claim.OpClaimSpend {
 			txid = ev.SpendTxID
 		}
-		if !hasTxID(rec.TxIDs, txid) {
+		if _, ok := set[txid]; !ok {
 			return fmt.Errorf("event %d: transaction %s is not in block %d", i, txid, ev.Height)
 		}
 		if ev.Op == claim.OpClaimSpend && ev.Resolved {
@@ -147,13 +158,4 @@ func verifyEventInclusion(events []chain.Event, blocks map[int64]BlockTxIDs) err
 		}
 	}
 	return nil
-}
-
-func hasTxID(ids []string, txid string) bool {
-	for _, id := range ids {
-		if id == txid {
-			return true
-		}
-	}
-	return false
 }
