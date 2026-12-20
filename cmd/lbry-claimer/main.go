@@ -1,17 +1,14 @@
-// Command lbry-claimer runs the scan daemon. With no subcommand it starts the
-// daemon; the other subcommands are kept for one-off runs and checks.
-// Shared flags may be written before or after the subcommand.
+// Command lbry-claimer runs the scan daemon. It is the producer: it reads
+// blocks, writes ranges, and verifies what it wrote. With no subcommand it
+// starts the daemon; daemon is also the only subcommand. Shared flags may be
+// written before or after it.
 //
 //	lbry-claimer [--config FILE]                 run the daemon (default)
 //	lbry-claimer daemon [--config FILE]         run the daemon
-//	lbry-claimer scan --from H [--to H] [--data DIR] [--config FILE]
-//	lbry-claimer verify --dir DIR [--config FILE]
-//	lbry-claimer verify-chain --dir DIR [--floor HEIGHT] [--config FILE]
 package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,11 +17,9 @@ import (
 	"syscall"
 
 	"github.com/urfave/cli/v3"
-	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/config"
 	"go.lumeweb.com/lbry-claimer/internal/daemon"
 	"go.lumeweb.com/lbry-claimer/internal/logging"
-	"go.lumeweb.com/lbry-claimer/internal/scan"
 	"go.uber.org/zap"
 )
 
@@ -46,9 +41,7 @@ func main() {
 //
 // An unknown command never reaches the error handling below. urfave/cli exits
 // the process itself with status 3, so the name check catches it first and
-// reports it as exit 2. A missing required flag does return an error, but only
-// when help was not also asked for: with --help, urfave shows the help and
-// returns no error, which is the right result for a help request.
+// reports it as exit 2.
 func runMain(args []string) int { return runMainWriters(args, os.Stdout, os.Stderr) }
 
 // runMainWriters is runMain with the output streams supplied, so tests can
@@ -70,23 +63,11 @@ func runMainWriters(args []string, stdout, stderr io.Writer) int {
 	}
 	argv := append([]string{appName}, args...)
 	if err := app.Run(context.Background(), argv); err != nil {
-		var ue *usageError
-		if errors.As(err, &ue) {
-			fmt.Fprintf(stderr, "%s: %s\n", appName, ue.Error())
-			return exitUsage
-		}
 		fmt.Fprintf(stderr, "%s: %v\n", appName, err)
 		return 1
 	}
 	return 0
 }
-
-// usageError marks a command line the parser accepted but the command cannot
-// run without. It exits 2 rather than 1 so a caller can tell a bad invocation
-// from a failed run.
-type usageError struct{ msg string }
-
-func (e *usageError) Error() string { return e.msg }
 
 func knownCommand(app *cli.Command, name string) bool {
 	for _, c := range app.Commands {
@@ -102,8 +83,8 @@ func knownCommand(app *cli.Command, name string) bool {
 //
 // urfave parses everything written before the subcommand against the root
 // command, which defines none of our flags, so "lbry-claimer --config prod.yaml
-// scan --from 1" would fail on --config at the root. Moving the subcommand to
-// the front lets shared flags appear on either side of it.
+// daemon" would fail on --config at the root. Moving the subcommand to the
+// front lets shared flags appear on either side of it.
 func splitCommand(app *cli.Command, args []string) (string, []string) {
 	takesValue := make(map[string]bool)
 	for _, c := range append([]*cli.Command{app}, app.Commands...) {
@@ -146,17 +127,6 @@ func isHelp(name string) bool {
 	return name == "help" || name == "-h" || name == "--help"
 }
 
-// writer resolves the stream a command prints to. urfave/cli propagates the
-// root's writer to subcommands, so one indirection covers every command and
-// lets tests capture output. Errors are printed by runMainWriters, which
-// already holds the stderr it was given.
-func writer(cmd *cli.Command) io.Writer {
-	if r := cmd.Root(); r != nil && r.Writer != nil {
-		return r.Writer
-	}
-	return os.Stdout
-}
-
 // newApp builds the command tree. The streams are parameters so tests can
 // capture output; production passes os.Stdout and os.Stderr.
 func newApp(stdout, stderr io.Writer) *cli.Command {
@@ -176,11 +146,11 @@ func newApp(stdout, stderr io.Writer) *cli.Command {
 		Description: "lbry-claimer reads LBRY blocks from a source and records the claim\n" +
 			"events inside them. Each run covers one contiguous block range and\n" +
 			"writes it to its own directory: the block headers, the claim events,\n" +
-			"and a proof placing every event in the block it came from.\n\n" +
-			"A range verifies on its own. verify-chain checks that the ranges on\n" +
-			"disk form one unbroken sequence from their first block to their last.\n" +
-			"Adding --floor also requires the sequence to begin at that height,\n" +
-			"which is the difference between contiguous and complete.\n\n" +
+			"a proof placing every event in the block it came from, and query views\n" +
+			"rebuilt from every verified event.\n\n" +
+			"Every range is verified as it is written. At startup the daemon checks\n" +
+			"that the ranges already on disk form one unbroken chain, so a deleted or\n" +
+			"gapped range stops it instead of being resumed over.\n\n" +
 			"With no subcommand, lbry-claimer runs the daemon, which follows the source\n" +
 			"tip and writes a range as blocks arrive.\n\n" +
 			"Configuration is an optional YAML file, then LBRY_CLAIMER_* environment\n" +
@@ -188,9 +158,6 @@ func newApp(stdout, stderr io.Writer) *cli.Command {
 			"LBRY_CLAIMER_LOGGING__LEVEL=debug sets logging.level.",
 		Commands: []*cli.Command{
 			daemonCommand(),
-			scanCommand(),
-			verifyCommand(),
-			verifyChainCommand(),
 		},
 	}
 }
@@ -222,188 +189,6 @@ func daemonCommand() *cli.Command {
 			})
 		},
 	}
-}
-
-func scanCommand() *cli.Command {
-	return &cli.Command{
-		Name:  "scan",
-		Usage: "write one range and exit",
-		Flags: append(sharedFlags(),
-			// HideDefault suppresses the "(default: 0)" urfave would otherwise
-			// render for an unset int. There is no default: --from is required.
-			&cli.Int64Flag{Name: "from", Usage: "first block height, inclusive (required)", HideDefault: true},
-			&cli.Int64Flag{Name: "to", Usage: "last block height, inclusive", DefaultText: "source tip"},
-			&cli.StringFlag{Name: "data", Usage: "where to write the range", DefaultText: "scan.data_dir"},
-		),
-		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if !cmd.IsSet("from") {
-				return &usageError{"--from is required"}
-			}
-			return withSetup(ctx, cmd, func(ctx context.Context, cfg *config.Config, lv logging.Leveled) error {
-				return runScan(ctx, cfg, lv, cmd)
-			})
-		},
-	}
-}
-
-func verifyCommand() *cli.Command {
-	return &cli.Command{
-		Name:  "verify",
-		Usage: "check one range directory",
-		Flags: append(sharedFlags(),
-			&cli.StringFlag{Name: "dir", Usage: "range directory (required)"},
-		),
-		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if !cmd.IsSet("dir") {
-				return &usageError{"--dir is required"}
-			}
-			// through withSetup so --config is honoured here too. It has nothing
-			// config-driven to do, but a broken config file must fail the same
-			// way on every subcommand rather than being silently skipped.
-			return withSetup(ctx, cmd, func(_ context.Context, _ *config.Config, _ logging.Leveled) error {
-				m, err := scan.Verify(cmd.String("dir"))
-				if err != nil {
-					return err
-				}
-				w := writer(cmd)
-				fmt.Fprintf(w, "ok %d..%d: %d headers, %d events, %d proofs\n",
-					m.From, m.To, m.HeaderCount, m.EventCount, m.ProofCount)
-				fmt.Fprintf(w, "header_root %s\nevent_root  %s\ntip         %s\n",
-					m.HeaderRoot, m.EventRoot, m.TipHash)
-				return nil
-			})
-		},
-	}
-}
-
-// verifyChainCommand checks that the ranges under a directory form one
-// continuous chain. A deleted or gapped range directory fails here even though
-// each remaining range still verifies on its own.
-//
-// With --floor, or scan.floor in config, the check also requires the chain to
-// begin at that height, which is the difference between contiguous and
-// complete.
-func verifyChainCommand() *cli.Command {
-	return &cli.Command{
-		Name:  "verify-chain",
-		Usage: "check that the ranges under a directory form one chain",
-		Flags: append(sharedFlags(),
-			&cli.StringFlag{Name: "dir", Usage: "directory holding the ranges (required)"},
-			&cli.Int64Flag{Name: "floor", Usage: "require the chain to begin at this height", DefaultText: "scan.floor"},
-		),
-		Action: func(ctx context.Context, cmd *cli.Command) error {
-			if !cmd.IsSet("dir") {
-				return &usageError{"--dir is required"}
-			}
-			return withSetup(ctx, cmd, func(_ context.Context, cfg *config.Config, _ logging.Leveled) error {
-				// Config is read before the floor is resolved, so a broken config
-				// fails whether or not --floor was given. Reading it only in the
-				// else branch made the same bad file exit 1 without --floor and 0
-				// with it.
-				//
-				// An unset --floor must not read as height 0, which would demand
-				// the chain begin at genesis. IsSet distinguishes "not given"
-				// from "given as 0", and only a given value beats the config.
-				floor := cfg.Scan.Floor
-				if cmd.IsSet("floor") {
-					floor = cmd.Int64("floor")
-				}
-				var (
-					rep *scan.ChainReport
-					err error
-				)
-				if floor >= 0 {
-					rep, err = scan.VerifyChainFloor(cmd.String("dir"), floor)
-				} else {
-					rep, err = scan.VerifyChain(cmd.String("dir"))
-				}
-				if err != nil {
-					return err
-				}
-				w := writer(cmd)
-				fmt.Fprintf(w, "chain ok %d..%d: %d ranges, %d headers, %d events, %d proofs\n",
-					rep.From, rep.To, rep.Ranges, rep.Headers, rep.Events, rep.Proofs)
-				if floor >= 0 {
-					fmt.Fprintf(w, "floor     %d\n", floor)
-				}
-				return nil
-			})
-		},
-	}
-}
-
-func runScan(ctx context.Context, cfg *config.Config, lv logging.Leveled, cmd *cli.Command) error {
-	from := cmd.Int64("from")
-	to := cmd.Int64("to")
-	src, err := daemon.Source(cfg)
-	if err != nil {
-		return err
-	}
-	if to <= 0 {
-		if to, err = src.TipHeight(ctx); err != nil {
-			return fmt.Errorf("tip height: %w", err)
-		}
-	}
-	if to < from {
-		return fmt.Errorf("--to %d is before --from %d", to, from)
-	}
-	out := cmd.String("data")
-	if out == "" {
-		out = cfg.Scan.DataDir
-	}
-
-	// A mid-history start would drop every spend of a claim created earlier,
-	// so require a verified range immediately below it.
-	ranges, err := scan.VerifiedRanges(out)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read output directory: %w", err)
-	}
-	var prevTo int64 = -1
-	if n := len(ranges); n > 0 {
-		prevTo = ranges[n-1].To
-	}
-	if err := scan.RequireStart(from, prevTo, cfg.Source.Type == "fixture"); err != nil {
-		return err
-	}
-	var seedEvents []chain.Event
-	for _, rg := range ranges {
-		if rg.To >= from {
-			continue
-		}
-		ev, err := scan.ReadEvents(rg.Dir)
-		if err != nil {
-			return fmt.Errorf("seed %s: %w", rg.Dir, err)
-		}
-		seedEvents = append(seedEvents, ev...)
-	}
-
-	log := lv.Logger.With(zap.String("component", "scan"))
-	scanner := scan.New(src)
-	scanner.Seed(seedEvents)
-	res, err := scanner.Scan(ctx, from, to)
-	if err != nil {
-		return err
-	}
-	// Write into a range directory, the same shape the daemon writes. A flat
-	// directory here would verify on its own but be invisible to
-	// verify-chain, which derives heights from the directory name.
-	dir := scan.RangeDir(out, from, to)
-	m, err := scan.Write(dir, res)
-	if err != nil {
-		return err
-	}
-	log.Info("range written",
-		zap.Int64("from", m.From), zap.Int64("to", m.To),
-		zap.Int("headers", m.HeaderCount), zap.Int("events", m.EventCount),
-		zap.Int("proofs", m.ProofCount), zap.String("dir", dir),
-	)
-	w := writer(cmd)
-	fmt.Fprintf(w, "scanned %d..%d: %d headers, %d events, %d proofs\n",
-		m.From, m.To, m.HeaderCount, m.EventCount, m.ProofCount)
-	fmt.Fprintf(w, "wrote %s\n", dir)
-	fmt.Fprintf(w, "header_root %s\nevent_root  %s\ntip         %s\n",
-		m.HeaderRoot, m.EventRoot, m.TipHash)
-	return nil
 }
 
 // withSetup loads config and logging, applies the logging overrides, installs

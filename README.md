@@ -19,8 +19,8 @@ This is an experiment. It has no releases, and the on-disk format is not settled
 The daemon starts at genesis, follows the tip, writes one range at a time, and stops
 cleanly on SIGINT or SIGTERM.
 
-`daemon` is the default command. `scan`, `verify`, and `verify-chain` exist for
-one-off runs. Shared flags work before or after the subcommand.
+`daemon` is the only subcommand and the default: with no subcommand, bare flags
+still start it. Shared flags work before or after it.
 
 To try it without the network, point the source at the bundled fixture:
 
@@ -31,12 +31,14 @@ source:
 scan:
   data_dir: /tmp/fxout
   depth: 11
+  start: 145000
 ```
 
-    lbry-claimer scan --config /tmp/fx.yaml --from 145000 --to 145010
-    lbry-claimer verify-chain --dir /tmp/fxout
+    ./lbry-claimer --config /tmp/fx.yaml
 
-That fixture window holds 11 headers, 15 events, and 15 proofs.
+The daemon writes the fixture window as one range — 11 headers, 15 events, and
+15 proofs — verifies it, exports the query views, then idles at the fixture's
+tip. Stop it with Ctrl-C.
 
 ## Configuration
 
@@ -54,7 +56,7 @@ Unknown keys are rejected.
 | `scan.poll` | 30 | seconds between ranges |
 | `scan.data_dir` | `data` | where the ranges live |
 | `scan.verify` | true | re-read and check each range the daemon writes |
-| `scan.floor` | unset | height this run started from, checked by `verify-chain --floor` |
+| `scan.floor` | unset | height the ranges on disk must begin at; checked when the daemon starts |
 
 Environment overrides use the `LBRY_CLAIMER_` prefix, with `__` for nesting:
 
@@ -63,8 +65,8 @@ Environment overrides use the `LBRY_CLAIMER_` prefix, with `__` for nesting:
 ## What a range holds
 
 Each range is a directory named `%08d-%08d` under `scan.data_dir`, holding four
-files. The daemon and the one-off `scan` both write through `scan.RangeDir`,
-because `verify-chain` reads the heights back out of the directory name.
+files. The daemon writes every range through `scan.RangeDir`, because the
+startup chain check reads the heights back out of the directory name.
 
 - `headers.bin` — one 112-byte header per block, concatenated in height order
   with no separators. Position *i* is height `from + i`, so no height is stored.
@@ -108,7 +110,8 @@ built.
 
 ## What verification checks
 
-`verify` re-reads one range and checks it against itself:
+The daemon verifies every range as it writes it, and at startup it re-checks
+every range already on disk. A range is checked against itself:
 
 - the header count, header root, and tip hash match the manifest;
 - every header parses, links to its predecessor, passes proof of work, and
@@ -121,18 +124,18 @@ built.
   branch recomputes to the header's merkle root;
 - every claim event matches the claim output in its raw transaction.
 
-`verify-chain` checks a whole output directory. It verifies each range on its
-own, then checks that the ranges are contiguous and that each `prev_hash` equals
-the previous range's tip hash. A deleted or gapped directory fails here even
-though every surviving range still verifies.
+The startup check covers the whole output directory: every range must verify on
+its own, the ranges must be contiguous, and each `prev_hash` must equal the
+previous range's tip hash. A deleted or gapped directory stops the daemon rather
+than letting it resume above the gap.
 
 ## What it does not prove
 
-Contiguity is not completeness. `verify-chain` proves the ranges on disk follow
+Contiguity is not completeness. The chain check proves the ranges on disk follow
 one another, but nothing on disk lies below the first range, so a directory that
 starts at height 145000 walks cleanly and is still not the chain from genesis.
-`--floor` narrows that gap to a height someone wrote down and meant. Only a run
-from genesis closes it.
+`scan.floor` narrows that gap to a height someone wrote down and meant. Only a
+run from genesis closes it.
 
 The proof file is not covered by a root hash. The manifest carries a proof count
 and every proof is checked individually, but nothing commits to the set as a
@@ -143,9 +146,9 @@ Claim values are digested, not stored. An event carries `value_len` and
 need it, but a later content view does.
 
 A spend of a claim created before the range produces no event at all rather than
-an error. That is why `scan --from` refuses a height above 1 unless a verified
-range ends at `from - 1`: the spend index starts empty, and the spend would
-quietly vanish from the event log.
+an error. That is why a mid-history start is refused unless a verified range ends
+at `start - 1`: the spend index starts empty, and the spend would quietly vanish
+from the event log.
 
 ## Exit codes
 
@@ -153,11 +156,11 @@ quietly vanish from the event log.
 |---|---|
 | 0 | success, or help was requested |
 | 1 | config, source, or verification failure |
-| 2 | unknown command, or a required flag missing |
+| 2 | unknown command |
 
 ## Layout
 
-    cmd/lbry-claimer   the CLI
+    cmd/lbry-claimer   the daemon entry point
     internal/chain     header parsing, claim extraction, proof of work, difficulty
     internal/claim     claim script parsing and the spend index
     internal/config    typed configuration and layered loading
