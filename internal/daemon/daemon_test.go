@@ -1356,6 +1356,151 @@ func TestRunWritesEntityShards(t *testing.T) {
 	}
 }
 
+const (
+	// The spends fixture carries seven valued events, each declaring one content
+	// source: ucberkeley's claim at 145151 and four of its updates, plus the
+	// hayati and trylang claims. The two hashes are the sdhash sources of
+	// ucberkeley's original claim and of one of its updates.
+	contentFixtureHash = "5372741d5fe36fc3777bf8576e313086fe1cc377f6522a6c24ded2de9a3f593166e19288994027cd12e19a7aa4c82d5b"
+	contentUpdateHash  = "ed6e02546aed61935753e2fbf7b8b50d2ef6f63835f9513afde3a29a10c7a355738035acf5d3a01840a139193e90d970"
+	contentRows        = 7
+)
+
+// TestRunWritesContentShards runs the daemon over the spends fixture and pins
+// that the sharded content view lands in the trie directory: bound to the last
+// checkpoint, every pointer the fixture's claim values declare reachable
+// through LookupContent, no file surviving for an unlisted slot, and a rebuild
+// when the shard manifest is deleted. The rebuild also proves seed() refills
+// raw values from each range's values.bin -- event rows do not carry them, so
+// without the refill the rebuilt shards would be empty.
+func TestRunWritesContentShards(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	// First run: scan the window; pointer files and the manifest land in the
+	// trie directory.
+	runToTip(New(cfg, lv.Logger, src))
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := ranges[len(ranges)-1]
+	trieDir := trie.Dir(cfg.Scan.DataDir)
+
+	md, err := os.ReadFile(trie.ContentShardsManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read content shards manifest: %v", err)
+	}
+	var m trie.ContentShardsManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		t.Fatalf("decode content shards manifest: %v", err)
+	}
+	// The manifest binds to the last checkpoint and counts what the pointer rows
+	// actually hold.
+	if m.Format != trie.ContentShardsFormat || m.Height != last.To || m.TipHash != last.Manifest.TipHash {
+		t.Fatalf("content shards manifest = %+v, want format %s height %d tip %s",
+			m, trie.ContentShardsFormat, last.To, last.Manifest.TipHash)
+	}
+	if m.TrieHeight != int64(spendsTip-spendsFrom+1) {
+		t.Fatalf("content shards manifest trie height = %d, want %d", m.TrieHeight, spendsTip-spendsFrom+1)
+	}
+	if m.Count != contentRows {
+		t.Fatalf("content manifest count = %d, want %d", m.Count, contentRows)
+	}
+	if m.Bits <= 0 || m.Bits > 16 {
+		t.Fatalf("content manifest bits = %d, outside sane range", m.Bits)
+	}
+
+	// The fixture's claim and one of its updates are reachable through their
+	// content hashes, each pointing at the same claim.
+	wantClaim := trie.ContentPointer{Kind: "sdhash", Hash: contentFixtureHash, Name: spendsName, ClaimID: spendsClaimID}
+	got, err := trie.LookupContent(trieDir, contentFixtureHash)
+	if err != nil || len(got) != 1 || got[0] != wantClaim {
+		t.Fatalf("LookupContent(claim hash) = (%+v, %v), want [%+v]", got, err, wantClaim)
+	}
+	wantUpdate := trie.ContentPointer{Kind: "sdhash", Hash: contentUpdateHash, Name: spendsName, ClaimID: spendsClaimID}
+	got, err = trie.LookupContent(trieDir, contentUpdateHash)
+	if err != nil || len(got) != 1 || got[0] != wantUpdate {
+		t.Fatalf("LookupContent(update hash) = (%+v, %v), want [%+v]", got, err, wantUpdate)
+	}
+	unknown := "0000000000000000000000000000000000000000000000000000000000000000"
+	if got, err := trie.LookupContent(trieDir, unknown); err != nil || len(got) != 0 {
+		t.Errorf("LookupContent(unknown hash) = (%+v, %v), want no pointers", got, err)
+	}
+
+	// Slot files exist exactly where the manifest lists them.
+	listed := make(map[int]bool, len(m.Slots))
+	for _, s := range m.Slots {
+		listed[s.Slot] = true
+	}
+	for slot := 0; slot < 1<<uint(m.Bits); slot++ {
+		_, err := os.Stat(filepath.Join(trie.ContentShardsDir(trieDir), fmt.Sprintf("%05d.jsonl", slot)))
+		if listed[slot] && err != nil {
+			t.Errorf("listed slot %d has no file", slot)
+		}
+		if !listed[slot] && err == nil {
+			t.Errorf("unlisted slot %d has a file", slot)
+		}
+	}
+
+	// Delete the manifest and restart: the daemon must rebuild the shards from
+	// the seeded coverage -- whose raw values seed() refilled from each range's
+	// values.bin -- rather than fail or export nothing.
+	if err := os.Remove(trie.ContentShardsManifestPath(trieDir)); err != nil {
+		t.Fatal(err)
+	}
+	src2, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src2))
+
+	if !trie.ContentShardsBound(trieDir, last.To, int64(spendsTip-spendsFrom+1), last.Manifest.TipHash) {
+		t.Fatal("rebuilt content shards are not bound to the checkpoint")
+	}
+	got, err = trie.LookupContent(trieDir, contentFixtureHash)
+	if err != nil || len(got) != 1 || got[0] != wantClaim {
+		t.Fatalf("LookupContent(claim hash) after rebuild = (%+v, %v), want [%+v]", got, err, wantClaim)
+	}
+}
+
 // flakySource fails RawBlockAt at chosen heights a bounded number of times and
 // delegates otherwise. It exists to exercise the daemon's retry path.
 type flakySource struct {

@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -98,7 +99,7 @@ func TestFixtureClaimValuesDecode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var valued, ok, unsupported int
+		var valued, ok, unsupported, sources int
 		for _, ev := range res.Events {
 			if len(ev.Value) == 0 {
 				continue
@@ -113,6 +114,8 @@ func TestFixtureClaimValuesDecode(t *testing.T) {
 				ok++
 				if m == nil {
 					t.Errorf("%s fixture height %d: ok status with nil meta", fx.label, ev.Height)
+				} else {
+					sources += len(m.Sources)
 				}
 			case claim.MetaUnsupportedVersion:
 				unsupported++
@@ -123,8 +126,8 @@ func TestFixtureClaimValuesDecode(t *testing.T) {
 		if valued == 0 {
 			t.Errorf("%s fixture produced no valued events", fx.label)
 		}
-		t.Logf("%s fixture: %d valued, %d ok, %d unsupported-version",
-			fx.label, valued, ok, unsupported)
+		t.Logf("%s fixture: %d valued, %d ok, %d unsupported-version, %d sources",
+			fx.label, valued, ok, unsupported, sources)
 	}
 }
 
@@ -198,5 +201,128 @@ func TestValuesPersistedAndVerified(t *testing.T) {
 	}
 	if _, err := Verify(dir); err != nil {
 		t.Errorf("legacy manifest should verify: %v", err)
+	}
+}
+
+// TestFillEventValuesRoundTrip pairs the persisted values back onto the events
+// ReadEvents returns: every valued event gets its exact bytes from the range's
+// values.bin, in order, and the filled count matches the manifest.
+func TestFillEventValuesRoundTrip(t *testing.T) {
+	res, err := spendFixtureScanner(t).Scan(context.Background(), spendFrom, spendTo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), RangeDirName(spendFrom, spendTo))
+	m, err := Write(dir, res)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	events, err := ReadEvents(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != len(res.Events) {
+		t.Fatalf("ReadEvents returned %d events, scan produced %d", len(events), len(res.Events))
+	}
+	if err := FillEventValues(dir, events); err != nil {
+		t.Fatalf("FillEventValues: %v", err)
+	}
+	filled := 0
+	for i, ev := range events {
+		if len(ev.Value) == 0 {
+			continue
+		}
+		filled++
+		if !bytes.Equal(ev.Value, res.Events[i].Value) {
+			t.Errorf("event %d value = %x, want %x", i, ev.Value, res.Events[i].Value)
+		}
+	}
+	if filled != m.ValueCount {
+		t.Errorf("filled %d values, manifest says %d", filled, m.ValueCount)
+	}
+}
+
+// TestFillEventValuesRejectsMismatch proves the fill is honest: a tampered
+// record fails the per-event hash check, and a truncated file fails the walk
+// instead of silently filling fewer events. A directory written before values
+// existed fills nothing and reports no error.
+func TestFillEventValuesRejectsMismatch(t *testing.T) {
+	res, err := spendFixtureScanner(t).Scan(context.Background(), spendFrom, spendTo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), RangeDirName(spendFrom, spendTo))
+	if _, err := Write(dir, res); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(dir, valuesName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tamper with the last record's payload: the event's ValueSHA256 no longer
+	// matches the bytes on disk.
+	tampered := append([]byte(nil), raw...)
+	tampered[len(tampered)-1] ^= 0xFF
+	if err := os.WriteFile(path, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	events, err := ReadEvents(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FillEventValues(dir, events); err == nil || !strings.Contains(err.Error(), "hash") {
+		t.Errorf("tampered record: err = %v, want hash mismatch", err)
+	}
+
+	// Truncate the file mid-record: the walk must fail, not stop quietly.
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	truncated := raw[:len(raw)-10]
+	if err := os.WriteFile(path, truncated, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	events, err = ReadEvents(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FillEventValues(dir, events); err == nil {
+		t.Error("truncated values.bin: want an error")
+	}
+
+	// A legacy range -- events and manifest but no values.bin -- fills nothing.
+	legacy := filepath.Join(t.TempDir(), RangeDirName(spendFrom, spendTo))
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eventsJSON, err := os.ReadFile(filepath.Join(dir, eventsName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, eventsName), eventsJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	md, err := json.MarshalIndent(map[string]any{"format": Format, "from": spendFrom, "to": spendTo}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, manifestName), append(md, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lev, err := ReadEvents(legacy)
+	if err != nil {
+		t.Fatalf("read legacy events: %v", err)
+	}
+	if err := FillEventValues(legacy, lev); err != nil {
+		t.Errorf("legacy range fill: %v, want silent no-op", err)
+	}
+	for i, ev := range lev {
+		if len(ev.Value) != 0 {
+			t.Errorf("legacy event %d got value bytes: %x", i, ev.Value)
+		}
 	}
 }

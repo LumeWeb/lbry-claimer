@@ -132,6 +132,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.reconcileEntityShards(ranges); err != nil {
 		return err
 	}
+	if err := r.reconcileContentShards(ranges); err != nil {
+		return err
+	}
 	r.log.Info("daemon started",
 		zap.String("source", r.cfg.Source.Type),
 		zap.String("address", r.address()),
@@ -190,6 +193,12 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 		ev, err := scan.ReadEvents(rg.Dir)
 		if err != nil {
 			return fmt.Errorf("seed %s: %w", rg.Dir, err)
+		}
+		// The content view derives from raw claim values, which event rows do
+		// not carry; refill them from each range's values.bin so a restart still
+		// sees the whole coverage. A pre-values range fills nothing.
+		if err := scan.FillEventValues(rg.Dir, ev); err != nil {
+			return fmt.Errorf("seed values %s: %w", rg.Dir, err)
 		}
 		events = append(events, ev...)
 	}
@@ -331,6 +340,13 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	// the commit window.
 	if _, _, err := r.writeEntityViews(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write entity views: %w", errTrieCommit, err)
+	}
+	// The content view is a pointer index, not another copy of the records:
+	// each content hash maps to the claim that declares it. It derives from the
+	// same verified events this range just committed; a failure here is fatal
+	// like the rest of the commit window.
+	if _, err := r.writeContentShards(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write content shards: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -714,4 +730,38 @@ func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesM
 	}
 	r.log.Info("entity views written", zap.Int("names", em.NameCount), zap.Int("claims", em.ClaimCount), zap.Int("slots", len(sm.Slots)), zap.Int64("height", em.Height))
 	return em, sm, nil
+}
+
+// reconcileContentShards makes the sharded content view match the trie state on
+// disk before the loop starts. When the shard manifest is bound to the current
+// checkpoint it is left as-is; when it is missing or stale the shards are
+// rebuilt from every verified event -- whose raw values seed() refilled from
+// each range's values.bin -- so an idle daemon still exports them. A cold start
+// has neither state nor coverage to reconcile against; its first range write
+// produces the shards.
+func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	if trie.ContentShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("content shards state unusable; rebuilding from verified coverage")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeContentShards(last.To, last.Manifest.TipHash)
+	return err
+}
+
+// writeContentShards rewrites the sharded content view bound to the current
+// checkpoint state. Callers sit at a durability boundary: after a range's
+// checkpoint is saved, or after a reconcile rebuilt the shards from coverage.
+func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.ContentShardsManifest, error) {
+	m, err := trie.WriteContentShards(trie.Dir(r.cfg.Scan.DataDir), r.events, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write content shards: %w", err)
+	}
+	r.log.Info("content shards written", zap.Int("rows", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
+	return m, nil
 }
