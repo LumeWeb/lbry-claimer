@@ -687,6 +687,83 @@ func TestWriteWinnersShardsPrunesUnoccupied(t *testing.T) {
 	}
 }
 
+// TestWriteWinnersShardsSkipUnchanged pins what an unchanged rewrite does not
+// repair. A slot whose rows hash to the sha256 the previous manifest already
+// records keeps its existing file even when that file's bytes were tampered
+// with: the write skips it, and LookupWinner fails loudly on the sha256 check.
+// A deleted slot file is rewritten because the stat check fails, and a slot
+// whose rows changed is always rewritten.
+func TestWriteWinnersShardsSkipUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	keepName := "alpha"
+	otherName := ""
+	for _, cand := range []string{"beta", "gamma", "delta", "epsilon"} {
+		if winnerSlot(cand, shardBits) != winnerSlot(keepName, shardBits) {
+			otherName = cand
+			break
+		}
+	}
+	if otherName == "" {
+		t.Fatal("no candidate name hashes to a slot distinct from alpha")
+	}
+	winners := map[string]Winner{
+		keepName:  {Name: keepName, ClaimID: "c1", TxID: "t1", Vout: 0, Amount: 1},
+		otherName: {Name: otherName, ClaimID: "c2", TxID: "t2", Vout: 0, Amount: 2},
+	}
+	if _, err := WriteWinnersShards(dir, winners, 10, 3, "tip-a"); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	// Tamper with the kept name's slot file; its bytes no longer match what the
+	// manifest records.
+	keepSlot := winnerSlot(keepName, shardBits)
+	keepPath := filepath.Join(WinnersShardsDir(dir), shardFileName(keepSlot))
+	data, err := os.ReadFile(keepPath)
+	if err != nil {
+		t.Fatalf("read kept slot: %v", err)
+	}
+	data[0] ^= 0xFF
+	if err := os.WriteFile(keepPath, data, 0o644); err != nil {
+		t.Fatalf("tamper kept slot: %v", err)
+	}
+
+	// Rewrite the same winners at a new checkpoint. The kept name's rows are
+	// unchanged, so its tampered file is skipped and lookup fails on the sha256.
+	if _, err := WriteWinnersShards(dir, winners, 20, 4, "tip-b"); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	if _, _, err := LookupWinner(dir, keepName); err == nil {
+		t.Error("tampered slot accepted; an unchanged rewrite should not repair it")
+	}
+
+	// Delete the other name's slot file: the stat check fails, so the rewrite
+	// puts it back.
+	otherSlot := winnerSlot(otherName, shardBits)
+	if err := os.Remove(filepath.Join(WinnersShardsDir(dir), shardFileName(otherSlot))); err != nil {
+		t.Fatalf("remove other slot: %v", err)
+	}
+	if _, err := WriteWinnersShards(dir, winners, 30, 5, "tip-c"); err != nil {
+		t.Fatalf("third write: %v", err)
+	}
+	w, ok, err := LookupWinner(dir, otherName)
+	if !ok || err != nil || w.Amount != 2 {
+		t.Errorf("deleted slot must be rewritten: winner=%+v ok=%v err=%v", w, ok, err)
+	}
+
+	// A changed row is always rewritten even though its file exists.
+	changed := map[string]Winner{
+		keepName:  {Name: keepName, ClaimID: "c1", TxID: "t1", Vout: 0, Amount: 1},
+		otherName: {Name: otherName, ClaimID: "c3", TxID: "t3", Vout: 1, Amount: 7},
+	}
+	if _, err := WriteWinnersShards(dir, changed, 40, 6, "tip-d"); err != nil {
+		t.Fatalf("fourth write: %v", err)
+	}
+	w, ok, err = LookupWinner(dir, otherName)
+	if !ok || err != nil || w.ClaimID != "c3" || w.Amount != 7 {
+		t.Errorf("changed row must be rewritten: winner=%+v ok=%v err=%v", w, ok, err)
+	}
+}
+
 // TestLookupWinner pins that a reader finds each winner through its hashed
 // slot, sees no winner for an absent name without an error, and never trusts a
 // tampered slot file: flipping one byte makes the sha256 check fire instead of

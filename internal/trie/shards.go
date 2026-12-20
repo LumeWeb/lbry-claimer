@@ -117,6 +117,10 @@ func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeigh
 		Bits:       shardBits,
 		Count:      len(winners),
 	}
+	// The previous manifest, when usable, lets an unchanged slot keep the file
+	// already on disk instead of committing identical bytes again.
+	prev := loadPrevShards(dir)
+
 	m.Slots = make([]WinnersShard, 0, len(slots))
 	for _, slot := range slots {
 		rows := bySlot[slot]
@@ -130,17 +134,25 @@ func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeigh
 			buf.WriteByte('\n')
 		}
 		data := buf.Bytes()
-		path := filepath.Join(WinnersShardsDir(dir), shardFileName(slot))
+		sum := sha256.Sum256(data)
+		sha := hex.EncodeToString(sum[:])
+		file := shardFileName(slot)
+		path := filepath.Join(WinnersShardsDir(dir), file)
+		// Slot files are written atomically, so a crash cannot leave a partial
+		// one behind; an unchanged slot's existing file is therefore already
+		// correct. An externally tampered slot is not repaired by an unchanged
+		// rewrite: it fails loudly at lookup until its name changes or the view
+		// rebuilds.
+		if old, ok := prev[slot]; ok && old.SHA256 == sha {
+			if _, err := os.Stat(path); err == nil {
+				m.Slots = append(m.Slots, WinnersShard{Slot: slot, File: file, Count: len(rows), SHA256: sha})
+				continue
+			}
+		}
 		if err := writeFileAtomic(path, data, winnersShardsTempPattern); err != nil {
 			return nil, err
 		}
-		sum := sha256.Sum256(data)
-		m.Slots = append(m.Slots, WinnersShard{
-			Slot:   slot,
-			File:   shardFileName(slot),
-			Count:  len(rows),
-			SHA256: hex.EncodeToString(sum[:]),
-		})
+		m.Slots = append(m.Slots, WinnersShard{Slot: slot, File: file, Count: len(rows), SHA256: sha})
 	}
 
 	// A slot whose last winner left must not keep a file. Prune every slot file
@@ -198,6 +210,26 @@ func parseShardName(name string) (int, bool) {
 		return 0, false
 	}
 	return slot, true
+}
+
+// loadPrevShards reads the manifest already in dir and returns its slots keyed
+// by slot number, or nil when there is nothing usable to compare against: a
+// missing or unreadable manifest, or one written with a different slot count,
+// whose slot numbers would not line up with this layout.
+func loadPrevShards(dir string) map[int]WinnersShard {
+	md, err := os.ReadFile(WinnersShardsManifestPath(dir))
+	if err != nil {
+		return nil
+	}
+	var m WinnersShardsManifest
+	if err := json.Unmarshal(md, &m); err != nil || m.Bits != shardBits {
+		return nil
+	}
+	out := make(map[int]WinnersShard, len(m.Slots))
+	for _, s := range m.Slots {
+		out[s.Slot] = s
+	}
+	return out
 }
 
 // WinnersShardsBound reports whether the sharded winner view in dir is bound to
