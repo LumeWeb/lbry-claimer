@@ -142,6 +142,13 @@ flag marking the claim that currently wins the name. It follows the same
 rewrite cadence and bindings; stale or missing files are rebuilt from verified
 coverage.
 
+A sharded copy of the entity view sits beside it as well: one file per occupied
+hash slot, with a manifest bound to the same checkpoint state. The entity view
+holds more data than the winner view, so it spreads over more slots and keeps
+each slot about as small as a winner slot. A reader resolves a name to its slot
+and fetches that one file to get every record under the name, checking the
+slot's checksum before trusting its rows.
+
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 

@@ -76,7 +76,10 @@ checkpoint and bound to the same triple; its bound check reads only the
 manifest, and `trie.LookupWinner` verifies each slot's sha256 on fetch.
 `trie.EntitiesPath` and
 `trie.EntitiesManifestPath` own the entity view the same way: one row per name,
-claims grouped by claim id.
+claims grouped by claim id. `trie.EntityShardsDir` and
+`trie.EntityShardsManifestPath` own the shard projection of the entity view the
+same way the winners shards do, with its own slot count and file naming;
+`trie.LookupEntity` verifies each slot's sha256 on fetch.
 
 **Structs.** Keep only fields something reads.
 
@@ -85,7 +88,8 @@ claims grouped by claim id.
 three view domains in `internal/index` follow the same rule, as do
 `trie.WinnersFormat` and the winners domain, and `trie.EntitiesFormat` and
 the entities domain, and `trie.WinnersShardsFormat` and the winners-shards
-domain that also pins slot placement.
+domain that also pins slot placement, and `trie.EntityShardsFormat` and the
+entities-shards domain.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
 index already written, so change it only with the user's approval. The same
 applies to the wire User-Agent.
