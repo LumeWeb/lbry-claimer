@@ -130,6 +130,11 @@ It is rewritten after each range's checkpoint and bound to the same height and
 tip hash; a stale or missing file is rebuilt from verified coverage rather than
 failing.
 
+A sharded copy of the winner view sits beside it for readers: one file per
+occupied hash slot, with a manifest bound to the same checkpoint state. A
+reader resolves a name to its slot and fetches that one file instead of the
+whole view, checking each slot's checksum before trusting its rows.
+
 Beside it the daemon writes the entity view: one row per name, with the claims
 under that name grouped by claim id so independent claims from different users
 stay separate records. Each group carries the claim's own events and a winner

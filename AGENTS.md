@@ -69,7 +69,12 @@ verified coverage, and a trie ahead of its checkpoint is rewound with lbcd's
 `ResetHeight`. `trie.WinnersPath` and `trie.WinnersManifestPath` own the winner
 view beside the checkpoint: one row per winning name, rewritten after each
 range's checkpoint, bound to the same height-and-tip-hash triple, and rebuilt
-from verified coverage when stale or missing. `trie.EntitiesPath` and
+from verified coverage when stale or missing. `trie.WinnersShardsDir` and
+`trie.WinnersShardsManifestPath` own the reader-facing shard projection of the
+winner view: one file per occupied hash slot, rewritten after each range's
+checkpoint and bound to the same triple; its bound check reads only the
+manifest, and `trie.LookupWinner` verifies each slot's sha256 on fetch.
+`trie.EntitiesPath` and
 `trie.EntitiesManifestPath` own the entity view the same way: one row per name,
 claims grouped by claim id.
 
@@ -79,7 +84,8 @@ claims grouped by claim id.
 `txidDomain` are written into every manifest and hashed into every root. `index.Format` and the
 three view domains in `internal/index` follow the same rule, as do
 `trie.WinnersFormat` and the winners domain, and `trie.EntitiesFormat` and
-the entities domain.
+the entities domain, and `trie.WinnersShardsFormat` and the winners-shards
+domain that also pins slot placement.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
 index already written, so change it only with the user's approval. The same
 applies to the wire User-Agent.
