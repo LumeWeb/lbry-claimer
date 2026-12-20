@@ -82,6 +82,10 @@ type Scanner struct {
 	// seed holds claim events from ranges already on disk. It is replayed into
 	// the spend index before scanning so a spend of an earlier claim resolves.
 	seed []chain.Event
+	// OnBlock, when set, receives every block's raw bytes as the range is
+	// scanned, after its header links check out. The daemon uses it to feed the
+	// claim trie; a non-nil error fails the range.
+	OnBlock func(height int64, raw []byte) error
 }
 
 func New(src source.BlockSource) *Scanner { return &Scanner{src: src} }
@@ -132,6 +136,11 @@ func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 		}
 		if txids != nil {
 			res.TxIDBlocks = append(res.TxIDBlocks, *txids)
+		}
+		if s.OnBlock != nil {
+			if err := s.OnBlock(height, raw); err != nil {
+				return nil, fmt.Errorf("block %d: %w", height, err)
+			}
 		}
 	}
 	if err := claim.CheckSpendEvents(res.Events); err != nil {

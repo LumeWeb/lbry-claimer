@@ -14,6 +14,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/index"
 	"go.lumeweb.com/lbry-claimer/internal/logging"
 	"go.lumeweb.com/lbry-claimer/internal/scan"
+	"go.lumeweb.com/lbry-claimer/internal/trie"
 	"go.uber.org/zap"
 )
 
@@ -132,6 +133,86 @@ func TestRunResumesFromLastRange(t *testing.T) {
 		case <-deadline:
 			t.Fatal("daemon did not reach the fixture tip after resume")
 		}
+	}
+}
+
+// TestRunRebuildsTrieOnCheckpointHashMismatch proves the checkpoint's tip-hash
+// binding fires. A checkpoint at the right height but carrying a foreign hash
+// is not trusted: the daemon rebuilds the trie from verified coverage and
+// saves a checkpoint bound to the ranges it actually verified.
+func TestRunRebuildsTrieOnCheckpointHashMismatch(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Scan.Start = -1
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := scan.New(src).Scan(context.Background(), 145000, 145003)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := scan.RangeDir(cfg.Scan.DataDir, 145000, 145003)
+	if _, err := scan.Write(dir, res); err != nil {
+		t.Fatal(err)
+	}
+	// Height matches the pre-written range; the hash does not.
+	fake := trie.Checkpoint{
+		Height:     145003,
+		TrieHeight: 4,
+		Hash:       "0000000000000000000000000000000000000000000000000000000000000000",
+	}
+	if err := trie.SaveCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)), fake); err != nil {
+		t.Fatal(err)
+	}
+
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
+
+	want := scan.RangeDirName(145008, 145010)
+	deadline := time.After(15 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon stopped before the tip: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("daemon did not reach the fixture tip after rebuild")
+		}
+	}
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastRange := ranges[len(ranges)-1]
+	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Height != lastRange.To || cp.Hash != lastRange.Manifest.TipHash {
+		t.Fatalf("checkpoint height/hash = %d/%s, want %d/%s",
+			cp.Height, cp.Hash, lastRange.To, lastRange.Manifest.TipHash)
+	}
+	// Rebuild fed 145000..145003 and the scan fed 145004..145010: eleven
+	// appended blocks.
+	if cp.TrieHeight != 11 {
+		t.Fatalf("checkpoint trie height = %d, want 11", cp.TrieHeight)
 	}
 }
 

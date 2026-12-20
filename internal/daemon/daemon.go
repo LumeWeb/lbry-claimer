@@ -3,17 +3,22 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/lbryio/lbcd/claimtrie"
+	"github.com/lbryio/lbcd/claimtrie/change"
+	"github.com/lbryio/lbcd/wire"
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/config"
 	"go.lumeweb.com/lbry-claimer/internal/index"
 	"go.lumeweb.com/lbry-claimer/internal/scan"
 	"go.lumeweb.com/lbry-claimer/internal/source"
+	"go.lumeweb.com/lbry-claimer/internal/trie"
 	"go.uber.org/zap"
 )
 
@@ -27,6 +32,11 @@ type Runner struct {
 	// events is every verified event seen so far, accumulated for the index.
 	// The seeded range events and each new range's events are appended here.
 	events []chain.Event
+	// ct is the claim trie committed to after each range; ext tracks the
+	// unspent claim outputs its extractor needs across restarts. Both are set
+	// by openTrie before the scan loop starts.
+	ct  *claimtrie.ClaimTrie
+	ext *trie.Extractor
 }
 
 func New(cfg *config.Config, log *zap.Logger, src source.BlockSource) *Runner {
@@ -89,12 +99,21 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.seed(ranges, next); err != nil {
 		return err
 	}
+	if err := r.openTrie(ctx, ranges); err != nil {
+		return err
+	}
+	defer func() {
+		if r.ct != nil {
+			r.ct.Close() // persists trie state; later calls would be undefined
+		}
+	}()
 	r.log.Info("daemon started",
 		zap.String("source", r.cfg.Source.Type),
 		zap.String("address", r.address()),
 		zap.Int64("next_height", next),
 		zap.String("data_dir", r.cfg.Scan.DataDir),
 		zap.Duration("poll", time.Duration(r.cfg.Scan.Poll)*time.Second),
+		zap.Int64("trie_height", int64(r.ct.Height())),
 	)
 
 	ticker := time.NewTicker(time.Duration(r.cfg.Scan.Poll) * time.Second)
@@ -175,13 +194,32 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		to = tip
 	}
 
+	// One rollback window covers the whole range. The trie is fed only after
+	// the range and index are durable, so a failed attempt leaves both the
+	// extractor and the trie exactly as they were.
+	r.ext.Begin()
+	var pending [][]change.Change
+	r.scan.OnBlock = func(height int64, raw []byte) error {
+		var block wire.MsgBlock
+		if err := block.Deserialize(bytes.NewReader(raw)); err != nil {
+			return fmt.Errorf("deserialize block %d for trie: %w", height, err)
+		}
+		chgs, err := r.ext.ChangesForBlock(block.Transactions)
+		if err != nil {
+			return fmt.Errorf("trie changes for block %d: %w", height, err)
+		}
+		pending = append(pending, chgs)
+		return nil
+	}
 	res, err := r.scan.Scan(ctx, from, to)
 	if err != nil {
+		r.ext.Rollback()
 		return err
 	}
 	dir := scan.RangeDir(r.cfg.Scan.DataDir, from, to)
 	m, err := scan.Write(dir, res)
 	if err != nil {
+		r.ext.Rollback()
 		return err
 	}
 	r.log.Info("range written",
@@ -195,6 +233,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 
 	if r.cfg.Scan.Verify {
 		if _, err := scan.Verify(dir); err != nil {
+			r.ext.Rollback()
 			return fmt.Errorf("verify %s: %w", dir, err)
 		}
 		r.log.Info("range verified", zap.String("dir", dir), zap.String("event_root", m.EventRoot))
@@ -204,7 +243,28 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		// The range is already on disk. Drop the unindexed events so a retry
 		// of the same height does not duplicate them in the next build.
 		r.events = r.events[:len(r.events)-len(res.Events)]
+		r.ext.Rollback()
 		return err
+	}
+	// The range and its index are durable: commit the trie, one staged block
+	// at a time, then save the checkpoint last. A crash inside this window can
+	// only leave the trie ahead of the checkpoint, which the next start rewinds.
+	cpPath := trie.CheckpointPath(trie.Dir(r.cfg.Scan.DataDir))
+	for _, chgs := range pending {
+		if err := trie.Apply(r.ct, chgs); err != nil {
+			return fmt.Errorf("apply trie changes: %w", err)
+		}
+		if err := r.ct.AppendBlock(false); err != nil {
+			return fmt.Errorf("append trie block: %w", err)
+		}
+	}
+	if err := trie.SaveCheckpoint(cpPath, trie.Checkpoint{
+		Height:     m.To,
+		TrieHeight: int64(r.ct.Height()),
+		Hash:       res.TipHash(),
+		UTXOs:      r.ext.ExportUTXOs(),
+	}); err != nil {
+		return fmt.Errorf("save trie checkpoint: %w", err)
 	}
 	*next = m.To + 1
 	return nil
@@ -245,4 +305,112 @@ func (r *Runner) startHeight(ctx context.Context, ranges []scan.Range) (int64, e
 		return 0, err
 	}
 	return auto, nil
+}
+
+// openTrie opens the claim trie state for the verified coverage. With no
+// ranges it starts empty. With ranges it needs a checkpoint whose height and
+// tip hash match the last verified range — the hash rejects a checkpoint left
+// by a different chain history at the same heights; the trie is then validated
+// against that checkpoint and rewound with ResetHeight if a crash left it
+// ahead. Missing, unreadable, or mismatched state is rebuilt by re-fetching
+// every block of the coverage and feeding only the trie, so an archive written
+// before this state existed recovers without a wipe. Winners are only as
+// complete as the coverage: a floored archive's trie starts at its floor,
+// like its event log.
+func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	cpPath := trie.CheckpointPath(dir)
+
+	if len(ranges) == 0 {
+		ct, err := trie.Open(dir)
+		if err != nil {
+			return fmt.Errorf("open claim trie: %w", err)
+		}
+		r.ct, r.ext = ct, trie.NewExtractor()
+		return nil
+	}
+
+	lastRange := ranges[len(ranges)-1]
+	last := lastRange.To
+	cp, cpErr := trie.LoadCheckpoint(cpPath)
+	if cpErr == nil && cp.Height == last && cp.Hash == lastRange.Manifest.TipHash {
+		ct, err := trie.Open(dir)
+		if err != nil {
+			return fmt.Errorf("open claim trie: %w", err)
+		}
+		switch {
+		case int64(ct.Height()) > cp.TrieHeight:
+			r.log.Warn("claimtrie is ahead of its checkpoint; rewinding",
+				zap.Int32("trie_height", ct.Height()),
+				zap.Int64("checkpoint_height", cp.TrieHeight))
+			if err := ct.ResetHeight(int32(cp.TrieHeight)); err != nil {
+				return fmt.Errorf("rewind claim trie: %w", err)
+			}
+		case int64(ct.Height()) < cp.TrieHeight:
+			return fmt.Errorf("claimtrie height %d is behind checkpoint %d; state cannot move forward", ct.Height(), cp.TrieHeight)
+		}
+		ext := trie.NewExtractor()
+		ext.LoadUTXOs(cp.UTXOs)
+		r.ct, r.ext = ct, ext
+		return nil
+	}
+
+	reason := "checkpoint missing"
+	switch {
+	case cpErr != nil && !errors.Is(cpErr, os.ErrNotExist):
+		reason = fmt.Sprintf("checkpoint unreadable: %v", cpErr)
+	case cpErr == nil && cp.Height != last:
+		reason = fmt.Sprintf("checkpoint height %d does not match last verified range %d", cp.Height, last)
+	case cpErr == nil:
+		reason = fmt.Sprintf("checkpoint hash %s does not match last verified range tip %s", cp.Hash, lastRange.Manifest.TipHash)
+	}
+	r.log.Warn("claimtrie state unusable; rebuilding from verified coverage",
+		zap.String("reason", reason),
+		zap.Int64("from", ranges[0].From),
+		zap.Int64("to", last))
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clear claim trie directory: %w", err)
+	}
+	ct, err := trie.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open claim trie: %w", err)
+	}
+	r.ct = ct
+	ext := trie.NewExtractor()
+	var lastHash string
+	for h := ranges[0].From; h <= last; h++ {
+		raw, hash, err := r.src.RawBlockAt(ctx, h)
+		if err != nil {
+			return fmt.Errorf("rebuild claimtrie block %d: %w", h, err)
+		}
+		var block wire.MsgBlock
+		if err := block.Deserialize(bytes.NewReader(raw)); err != nil {
+			return fmt.Errorf("rebuild claimtrie deserialize block %d: %w", h, err)
+		}
+		chgs, err := ext.ChangesForBlock(block.Transactions)
+		if err != nil {
+			return fmt.Errorf("rebuild claimtrie changes for block %d: %w", h, err)
+		}
+		if err := trie.Apply(ct, chgs); err != nil {
+			return fmt.Errorf("rebuild claimtrie apply at block %d: %w", h, err)
+		}
+		if err := ct.AppendBlock(false); err != nil {
+			return fmt.Errorf("rebuild claimtrie append block %d: %w", h, err)
+		}
+		lastHash = hash
+	}
+	if err := trie.SaveCheckpoint(cpPath, trie.Checkpoint{
+		Height:     last,
+		TrieHeight: int64(ct.Height()),
+		Hash:       lastHash,
+		UTXOs:      ext.ExportUTXOs(),
+	}); err != nil {
+		return fmt.Errorf("save rebuilt checkpoint: %w", err)
+	}
+	r.ext = ext
+	r.log.Info("claimtrie rebuilt",
+		zap.Int64("from", ranges[0].From),
+		zap.Int64("to", last),
+		zap.Int64("trie_height", int64(ct.Height())))
+	return nil
 }
