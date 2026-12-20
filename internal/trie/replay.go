@@ -89,7 +89,8 @@ func (e *Extractor) Rollback() {
 	e.undo = e.undo[:0]
 }
 
-// ChangesForBlock mirrors lbcd's claimtrie chain converter. Coinbase inputs
+// ChangesForBlock mirrors lbcd's claimtrie chain converter, skipping claim
+// scripts that cannot be parsed instead of failing on them. Coinbase inputs
 // are skipped; claim outputs are recorded as unspent claim scripts. A spent
 // output whose script is unknown (created before the tracked coverage) is
 // skipped, the same honesty gap the event log has for mid-history spends.
@@ -132,11 +133,13 @@ func (e *Extractor) ChangesForBlock(txs []*wire.MsgTx) ([]change.Change, error) 
 
 		for i, txOut := range tx.TxOut {
 			cs, err := txscript.ExtractClaimScript(txOut.PkScript)
-			if txscript.IsErrorCode(err, txscript.ErrNotClaimScript) {
-				continue
-			}
 			if err != nil {
-				return nil, fmt.Errorf("%s output %d: %w", tx.TxHash(), i, err)
+				// Not a claim script, or one that cannot be parsed. The event
+				// log counts these as malformed and keeps going; the trie skips
+				// them too, because failing would wedge the daemon at a height
+				// whose range already verified, and the script is unrepresentable
+				// anyway — its name and opcode cannot be read.
+				continue
 			}
 
 			op := wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)}

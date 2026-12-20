@@ -10,6 +10,7 @@ import (
 	"github.com/lbryio/lbcd/chaincfg/chainhash"
 	"github.com/lbryio/lbcd/claimtrie/change"
 	"github.com/lbryio/lbcd/claimtrie/node"
+	"github.com/lbryio/lbcd/txscript"
 	"github.com/lbryio/lbcd/wire"
 	"go.lumeweb.com/lbry-claimer/internal/source"
 )
@@ -206,4 +207,34 @@ func TestTrieFollowsFixtureSpends(t *testing.T) {
 		t.Fatal("HasActiveBestClaim = false, want true")
 	}
 	t.Logf("takenOverAt=%d", tn.TakenOverAt)
+}
+
+// TestChangesForBlockSkipsMalformedClaimScript pins the skip for a claim-
+// prefixed output that cannot be parsed: the script here is the claim opcode
+// with nothing after it. The event log counts such outputs as malformed and
+// keeps going; failing the block instead would wedge the daemon at a height
+// whose range already verified.
+func TestChangesForBlockSkipsMalformedClaimScript(t *testing.T) {
+	script := []byte{txscript.OP_CLAIMNAME}
+	// Pin the fixture's property: it must fail parsing as something other
+	// than ErrNotClaimScript, or the skip would not be what is exercised.
+	if _, perr := txscript.ExtractClaimScript(script); perr == nil ||
+		txscript.IsErrorCode(perr, txscript.ErrNotClaimScript) {
+		t.Fatalf("fixture script error = %v; want a parse failure", perr)
+	}
+	tx := &wire.MsgTx{
+		TxIn:  []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: 0}}},
+		TxOut: []*wire.TxOut{{Value: 1, PkScript: script}},
+	}
+	ext := NewExtractor()
+	changes, err := ext.ChangesForBlock([]*wire.MsgTx{tx})
+	if err != nil {
+		t.Fatalf("ChangesForBlock: %v", err)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("changes = %d, want 0", len(changes))
+	}
+	if ext.UTXOCount() != 0 {
+		t.Fatalf("utxos = %d, want 0", ext.UTXOCount())
+	}
 }
