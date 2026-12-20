@@ -64,10 +64,9 @@ func utxoKeys(m map[wire.OutPoint][]byte) []string {
 	return out
 }
 
-// TestCheckpointRoundTrip is adapted from the design/v2-modular-index test:
-// Checkpoint dropped Touched and gained TrieHeight, so the assertions follow
-// the new fields. The checkpoint path comes from CheckpointPath, not a
-// hardcoded name.
+// TestCheckpointRoundTrip saves a checkpoint and reloads it: Checkpoint
+// dropped Touched and gained TrieHeight, so the assertions follow the new
+// fields. The checkpoint path comes from CheckpointPath, not a hardcoded name.
 func TestCheckpointRoundTrip(t *testing.T) {
 	op := wire.OutPoint{Hash: chainhash.Hash{1, 2, 3}, Index: 7}
 	ex := NewExtractor()

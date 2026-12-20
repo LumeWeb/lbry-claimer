@@ -5,9 +5,8 @@
 // rewinds it with lbcd's ResetHeight when a crash leaves it ahead of the
 // resume checkpoint.
 //
-// The extractor and change dispatch are adapted from the design/v2-modular-
-// index branch, which mirrors lbcd's own chain converter; the same lbcd
-// version (v0.22.119) backs both modules.
+// The extractor and change dispatch mirror lbcd's own chain converter for
+// lbcd v0.22.119, the version this module depends on.
 package trie
 
 import (
