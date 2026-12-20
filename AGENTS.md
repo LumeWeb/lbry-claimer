@@ -67,6 +67,13 @@ reload.
 source of the range directory shape. Never build one by hand. The index lives
 beside the ranges: `index.Dir` and `index.ManifestPath` own that shape.
 
+**Trie state.** `trie.Dir` owns the claim trie directory beside the ranges, and
+`trie.CheckpointPath` the resume checkpoint inside it. The trie is fed only
+after a range and its index are durable. The checkpoint binds height and tip
+hash to the last verified range; missing or mismatched state is rebuilt from
+verified coverage, and a trie ahead of its checkpoint is rewound with lbcd's
+`ResetHeight`.
+
 **Structs.** Keep only fields something reads.
 
 **Commitment identities.** `scan.Format`, `headerDomain`, `eventDomain`, and
@@ -100,9 +107,8 @@ fix a comment it had not touched, and a later commit had to correct it.
 
 ## Not built, deliberately
 
-No workers, no checkpoint file beyond the verified ranges on disk, no claimtrie
-state, no publication, no signing, no sharding, no config reload, no metadata
-decoding, no DHT or swarm client.
+No workers, no publication, no signing, no sharding, no config reload, no
+metadata decoding, no DHT or swarm client.
 
 Each of these was cut on purpose. Add one only when a measurement or a consumer
 demands it, and say which.
