@@ -22,6 +22,10 @@ import (
 	"go.uber.org/zap"
 )
 
+// errTrieCommit marks a failure inside the trie commit window in step. Such a
+// failure is fatal to the run instead of retried: see the commit loop there.
+var errTrieCommit = errors.New("trie commit failed")
+
 // Runner owns the loop. It is safe to run once; it is not safe to run twice
 // at the same time against the same output directory.
 type Runner struct {
@@ -125,6 +129,14 @@ func (r *Runner) Run(ctx context.Context) error {
 				r.log.Info("daemon stopped", zap.Int64("next_height", next))
 				return nil
 			}
+			if errors.Is(err, errTrieCommit) {
+				// The trie holds what the failed attempt appended; an in-process
+				// retry would append those blocks again and lose spends whose
+				// outputs the attempt already consumed. The checkpoint stays
+				// stale, so the next start rebuilds from verified coverage.
+				r.log.Error("trie commit failed; stopping", zap.Int64("next_height", next), zap.Error(err))
+				return err
+			}
 			// A failed range must not skip blocks. Log and retry the same
 			// height on the next tick.
 			r.log.Error("scan range failed", zap.Int64("height", next), zap.Error(err))
@@ -194,9 +206,10 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		to = tip
 	}
 
-	// One rollback window covers the whole range. The trie is fed only after
-	// the range and index are durable, so a failed attempt leaves both the
-	// extractor and the trie exactly as they were.
+	// The rollback window covers everything up to durability: a failure before
+	// the range is written rolls the extractor back exactly. Failures inside
+	// the trie commit window after it are fatal to the run instead of retried,
+	// because the trie already holds what the failed attempt appended.
 	r.ext.Begin()
 	var pending [][]change.Change
 	r.scan.OnBlock = func(height int64, txs []*wire.MsgTx) error {
@@ -243,15 +256,20 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		return err
 	}
 	// The range and its index are durable: commit the trie, one staged block
-	// at a time, then save the checkpoint last. A crash inside this window can
-	// only leave the trie ahead of the checkpoint, which the next start rewinds.
+	// at a time, then save the checkpoint last. A failure anywhere in this
+	// window is fatal to the run (errTrieCommit), not retried in-process: the
+	// trie already holds what the failed attempt appended, and a retry would
+	// append those blocks again while losing spends whose outputs the attempt
+	// already consumed from the extractor. The checkpoint stays stale, so the
+	// next start sees the height and hash mismatch and rebuilds from verified
+	// coverage.
 	cpPath := trie.CheckpointPath(trie.Dir(r.cfg.Scan.DataDir))
 	for _, chgs := range pending {
 		if err := trie.Apply(r.ct, chgs); err != nil {
-			return fmt.Errorf("apply trie changes: %w", err)
+			return fmt.Errorf("%w: apply trie changes: %w", errTrieCommit, err)
 		}
 		if err := r.ct.AppendBlock(false); err != nil {
-			return fmt.Errorf("append trie block: %w", err)
+			return fmt.Errorf("%w: append trie block: %w", errTrieCommit, err)
 		}
 	}
 	if err := trie.SaveCheckpoint(cpPath, trie.Checkpoint{
@@ -260,7 +278,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		Hash:       res.TipHash(),
 		UTXOs:      r.ext.ExportUTXOs(),
 	}); err != nil {
-		return fmt.Errorf("save trie checkpoint: %w", err)
+		return fmt.Errorf("%w: save trie checkpoint: %w", errTrieCommit, err)
 	}
 	*next = m.To + 1
 	return nil
