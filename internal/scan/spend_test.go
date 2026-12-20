@@ -42,8 +42,9 @@ func TestScanSpendFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Headers) != 11 || len(res.Events) != 11 || len(res.Proofs) != 7 {
-		t.Fatalf("headers=%d events=%d proofs=%d", len(res.Headers), len(res.Events), len(res.Proofs))
+	// The 11 events sit in four blocks, so four transaction-ID records exist.
+	if len(res.Headers) != 11 || len(res.Events) != 11 || len(res.TxIDBlocks) != 4 {
+		t.Fatalf("headers=%d events=%d txid blocks=%d", len(res.Headers), len(res.Events), len(res.TxIDBlocks))
 	}
 
 	wantRaw, err := os.ReadFile(spendGoldenFile)
@@ -169,7 +170,7 @@ func TestSpendFixtureVerifiesAsChain(t *testing.T) {
 	if report.From != spendFrom || report.To != spendTo {
 		t.Fatalf("chain %d..%d, want %d..%d", report.From, report.To, spendFrom, spendTo)
 	}
-	if report.Events != 11 || report.Proofs != 7 {
-		t.Fatalf("events=%d proofs=%d", report.Events, report.Proofs)
+	if report.Events != 11 {
+		t.Fatalf("events=%d, want 11", report.Events)
 	}
 }

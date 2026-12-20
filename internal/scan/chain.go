@@ -25,7 +25,6 @@ type ChainReport struct {
 	Ranges  int
 	Headers int
 	Events  int
-	Proofs  int
 }
 
 // VerifyChain walks every verified range under dir and checks that they form
@@ -68,7 +67,6 @@ func VerifyChain(dir string) (*ChainReport, error) {
 		rep.Ranges++
 		rep.Headers += m.HeaderCount
 		rep.Events += m.EventCount
-		rep.Proofs += m.ProofCount
 	}
 	return rep, nil
 }

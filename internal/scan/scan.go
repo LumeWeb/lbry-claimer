@@ -22,21 +22,22 @@ const (
 	// invalidates every range already written, which is free now and expensive
 	// once the archive is distributed.
 	Format = "lbry-index/1"
-	// headerDomain and eventDomain are hashed in front of the bytes each root
-	// covers, so a header root can never be mistaken for an event root and
-	// neither can be reinterpreted as describing something else.
+	// headerDomain, eventDomain, and txidDomain are hashed in front of the
+	// bytes each root covers, so no root can be mistaken for another and none
+	// can be reinterpreted as describing something else.
 	headerDomain = "lbry-index/headers/1\n"
 	eventDomain  = "lbry-index/events/1\n"
+	txidDomain   = "lbry-index/txids/1\n"
 	manifestName = "manifest.json"
 	headersName  = "headers.bin"
 	eventsName   = "events.jsonl"
-	proofsName   = "txproofs.jsonl"
+	txidsName    = "txids.jsonl"
 )
 
 // HeaderRecord is the in-memory form of a block header. Only the fields that
 // something reads are kept: Height keys the header map, Hash and PrevHash link
-// the range and bind the manifest, and MerkleRoot is what a transaction proof
-// is checked against. The rest -- claimtrie root, timestamp, bits -- were
+// the range and bind the manifest, and MerkleRoot is what the block's recorded
+// transaction IDs are checked against. The rest -- claimtrie root, timestamp, bits -- were
 // written and never read; a reader that needs them parses Raw.
 type HeaderRecord struct {
 	Height     int64
@@ -56,11 +57,11 @@ func (h HeaderRecord) RawHeader() ([]byte, error) {
 }
 
 type Result struct {
-	From    int64
-	To      int64
-	Headers []HeaderRecord
-	Events  []chain.Event
-	Proofs  []TxProof
+	From       int64
+	To         int64
+	Headers    []HeaderRecord
+	Events     []chain.Event
+	TxIDBlocks []BlockTxIDs
 }
 
 type Manifest struct {
@@ -73,7 +74,7 @@ type Manifest struct {
 	HeaderRoot  string `json:"header_root"`
 	EventCount  int    `json:"event_count"`
 	EventRoot   string `json:"event_root"`
-	ProofCount  int    `json:"proof_count"`
+	TxIDRoot    string `json:"txid_root"` // root over the exact txids.jsonl lines
 }
 
 type Scanner struct {
@@ -125,11 +126,13 @@ func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 		})
 		events := spends.ProcessBlock(info)
 		res.Events = append(res.Events, events...)
-		proofs, err := buildProofs(height, raw, events)
+		txids, err := buildBlockTxIDs(height, raw, events)
 		if err != nil {
 			return nil, err
 		}
-		res.Proofs = append(res.Proofs, proofs...)
+		if txids != nil {
+			res.TxIDBlocks = append(res.TxIDBlocks, *txids)
+		}
 	}
 	if err := claim.CheckSpendEvents(res.Events); err != nil {
 		return nil, err
@@ -172,7 +175,8 @@ func Write(dir string, r *Result) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writeProofs(filepath.Join(dir, proofsName), r.Proofs); err != nil {
+	txidRoot, err := writeTxIDs(filepath.Join(dir, txidsName), r.TxIDBlocks)
+	if err != nil {
 		return nil, err
 	}
 	m := &Manifest{
@@ -185,7 +189,7 @@ func Write(dir string, r *Result) (*Manifest, error) {
 		HeaderRoot:  headerRoot,
 		EventCount:  len(r.Events),
 		EventRoot:   eventRoot,
-		ProofCount:  len(r.Proofs),
+		TxIDRoot:    txidRoot,
 	}
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -219,17 +223,26 @@ func writeHeaders(path string, headers []HeaderRecord) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func writeProofs(path string, proofs []TxProof) error {
+// writeTxIDs stores one record per block that carries claim events and
+// returns the root over the exact lines, the same pattern the event file uses.
+func writeTxIDs(path string, blocks []BlockTxIDs) (string, error) {
+	h := sha256.New()
+	h.Write([]byte(txidDomain))
 	var buf []byte
-	for _, p := range proofs {
-		line, err := json.Marshal(p)
+	for _, rec := range blocks {
+		line, err := json.Marshal(rec)
 		if err != nil {
-			return err
+			return "", err
 		}
+		h.Write(line)
+		h.Write([]byte{'\n'})
 		buf = append(buf, line...)
 		buf = append(buf, '\n')
 	}
-	return writeAtomic(path, buf)
+	if err := writeAtomic(path, buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func writeEvents(path string, events []chain.Event) (string, error) {

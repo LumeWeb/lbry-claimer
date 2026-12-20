@@ -77,7 +77,7 @@ func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, erro
 	}
 
 	txids := txIDs(block.Transactions)
-	if root := merkleRootFromIDs(txids); root != block.Header.MerkleRoot {
+	if root := MerkleRootFromIDs(txids); root != block.Header.MerkleRoot {
 		return nil, fmt.Errorf("merkle root mismatch at %d: computed %s header %s",
 			height, root.String(), block.Header.MerkleRoot.String())
 	}
@@ -203,12 +203,12 @@ func txIDs(txs []*wire.MsgTx) []chainhash.Hash {
 // The root is in internal byte order, like chainhash.Hash.String() displays
 // reversed.
 func MerkleRoot(txs []*wire.MsgTx) chainhash.Hash {
-	return merkleRootFromIDs(txIDs(txs))
+	return MerkleRootFromIDs(txIDs(txs))
 }
 
-// merkleRootFromIDs folds a list of txids down to one root. An odd level
+// MerkleRootFromIDs folds a list of txids down to one root. An odd level
 // duplicates its last element, as Bitcoin does. The input is not modified.
-func merkleRootFromIDs(level []chainhash.Hash) chainhash.Hash {
+func MerkleRootFromIDs(level []chainhash.Hash) chainhash.Hash {
 	if len(level) == 0 {
 		return chainhash.Hash{}
 	}

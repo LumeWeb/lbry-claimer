@@ -27,8 +27,9 @@ func TestScanFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Headers) != 11 || len(res.Events) != 15 || len(res.Proofs) != 15 {
-		t.Fatalf("headers=%d events=%d proofs=%d", len(res.Headers), len(res.Events), len(res.Proofs))
+	// The 15 events sit in two blocks, so two transaction-ID records exist.
+	if len(res.Headers) != 11 || len(res.Events) != 15 || len(res.TxIDBlocks) != 2 {
+		t.Fatalf("headers=%d events=%d txid blocks=%d", len(res.Headers), len(res.Events), len(res.TxIDBlocks))
 	}
 	if res.Events[0].Height != 145002 {
 		t.Fatalf("first event height = %d", res.Events[0].Height)
@@ -62,7 +63,7 @@ func TestWriteVerifyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.HeaderRoot == "" || m.EventRoot == "" || m.TipHash == "" || m.ProofCount != 15 {
+	if m.HeaderRoot == "" || m.EventRoot == "" || m.TxIDRoot == "" || m.TipHash == "" {
 		t.Fatalf("incomplete manifest: %+v", m)
 	}
 	got, err := Verify(dir)
@@ -135,7 +136,7 @@ func TestScanRangeErrors(t *testing.T) {
 	}
 }
 
-func TestProofTamper(t *testing.T) {
+func TestTxIDTamper(t *testing.T) {
 	res, err := fixtureScanner(t).Scan(context.Background(), 145000, 145010)
 	if err != nil {
 		t.Fatal(err)
@@ -144,45 +145,57 @@ func TestProofTamper(t *testing.T) {
 	if _, err := Write(dir, res); err != nil {
 		t.Fatal(err)
 	}
-	proofPath := filepath.Join(dir, proofsName)
-	raw, err := os.ReadFile(proofPath)
+	txidsPath := filepath.Join(dir, txidsName)
+	raw, err := os.ReadFile(txidsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lines := bytes.SplitN(raw, []byte{'\n'}, 2)
-	var p TxProof
-	if err := json.Unmarshal(lines[0], &p); err != nil {
+	var rec BlockTxIDs
+	if err := json.Unmarshal(lines[0], &rec); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Branch) == 0 {
-		t.Fatal("proof has no branch")
+	if len(rec.TxIDs) == 0 {
+		t.Fatal("record has no transaction ids")
 	}
-	if p.Branch[0][0] == '0' {
-		p.Branch[0] = "1" + p.Branch[0][1:]
+	// Flip the first character of the first ID: the recomputed merkle root no
+	// longer matches the header, so inclusion must fail.
+	id := rec.TxIDs[0]
+	if id[0] == '0' {
+		rec.TxIDs[0] = "1" + id[1:]
 	} else {
-		p.Branch[0] = "0" + p.Branch[0][1:]
+		rec.TxIDs[0] = "0" + id[1:]
 	}
-	line, err := json.Marshal(p)
+	line, err := json.Marshal(rec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(proofPath, append(append(line, '\n'), lines[1]...), 0o644); err != nil {
+	if err := os.WriteFile(txidsPath, append(append(line, '\n'), lines[1]...), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Verify(dir); err == nil {
-		t.Fatal("verify accepted a changed merkle branch")
+	if _, err := Verify(dir); err == nil || !strings.Contains(err.Error(), "merkle root") {
+		t.Fatalf("verify accepted or misreported a changed tx id: %v", err)
 	}
 
-	// Dropping a proof must also fail, even if the remaining lines are valid.
-	if err := os.WriteFile(proofPath, raw[:len(raw)-len(lines[1])], 0o644); err != nil {
+	// Dropping every record but the first must fail on the file root, even
+	// though the surviving line is well formed and checks out against its
+	// header.
+	single := append(append([]byte(nil), lines[0]...), '\n')
+	if err := os.WriteFile(txidsPath, single, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Verify(dir); err == nil {
-		t.Fatal("verify accepted a missing proof")
+	if _, err := Verify(dir); err == nil || !strings.Contains(err.Error(), "txid root") {
+		t.Fatalf("verify accepted a missing tx id record: %v", err)
 	}
 }
 
-func TestEventProofRejectsConsistentRewrite(t *testing.T) {
+// TestEventInclusionRejectsForeignTx rewrites an event to point at a
+// transaction that is not in its block, then commits the rewrite consistently:
+// the event root is recomputed and the manifest updated. Inclusion must still
+// reject it, because the ID is not among the block's recorded transactions.
+// Event content is out of scope here -- verification no longer re-derives
+// amounts or scripts from raw transactions.
+func TestEventInclusionRejectsForeignTx(t *testing.T) {
 	res, err := fixtureScanner(t).Scan(context.Background(), 145000, 145010)
 	if err != nil {
 		t.Fatal(err)
@@ -197,7 +210,9 @@ func TestEventProofRejectsConsistentRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	events[0].Amount++
+	// Event 0 is a claim at height 145002; no spend in the fixture resolves
+	// it, so inclusion is the only check that can see the rewrite.
+	events[0].TxID = strings.Repeat("ff", 32)
 	newRoot, err := writeEvents(eventsPath, events)
 	if err != nil {
 		t.Fatal(err)
@@ -210,13 +225,13 @@ func TestEventProofRejectsConsistentRewrite(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, manifestName), append(raw, '\n'), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Verify(dir); err == nil {
-		t.Fatal("verify accepted an event whose amount is not in the transaction")
+	if _, err := Verify(dir); err == nil || !strings.Contains(err.Error(), "not in block") {
+		t.Fatalf("verify accepted or misreported a foreign tx id: %v", err)
 	}
 }
 
 // TestCommitmentIdentities pins the strings that every published archive
-// carries. The format name is written into each manifest and the two domain
+// carries. The format name is written into each manifest and the domain
 // separators are hashed into every root, so changing one silently invalidates
 // every range already written. Nothing is released yet, so the change is free
 // now and expensive later.
@@ -224,10 +239,10 @@ func TestCommitmentIdentities(t *testing.T) {
 	if Format != "lbry-index/1" {
 		t.Errorf("Format = %q, want lbry-index/1", Format)
 	}
-	if headerDomain == eventDomain {
-		t.Error("header and event domain separators collide")
+	if headerDomain == eventDomain || headerDomain == txidDomain || eventDomain == txidDomain {
+		t.Error("domain separators collide")
 	}
-	for name, d := range map[string]string{"header": headerDomain, "event": eventDomain} {
+	for name, d := range map[string]string{"header": headerDomain, "event": eventDomain, "txid": txidDomain} {
 		if !strings.HasPrefix(d, "lbry-index/") {
 			t.Errorf("%s domain %q left the project namespace", name, d)
 		}
