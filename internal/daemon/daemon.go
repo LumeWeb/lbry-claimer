@@ -60,7 +60,7 @@ func (r *Runner) address() string {
 // Run blocks until ctx is cancelled. It returns nil on a clean stop and an
 // error only when the loop itself failed.
 func (r *Runner) Run(ctx context.Context) error {
-	ranges, err := scan.VerifiedRanges(r.cfg.Scan.OutDir)
+	ranges, err := scan.VerifiedRanges(r.cfg.Scan.DataDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read output directory: %w", err)
 	}
@@ -74,9 +74,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if len(ranges) > 0 {
 		var err error
 		if r.cfg.Scan.Floor >= 0 {
-			_, err = scan.VerifyChainFloor(r.cfg.Scan.OutDir, r.cfg.Scan.Floor)
+			_, err = scan.VerifyChainFloor(r.cfg.Scan.DataDir, r.cfg.Scan.Floor)
 		} else {
-			_, err = scan.VerifyChain(r.cfg.Scan.OutDir)
+			_, err = scan.VerifyChain(r.cfg.Scan.DataDir)
 		}
 		if err != nil {
 			return fmt.Errorf("existing output is not a chain: %w", err)
@@ -93,7 +93,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		zap.String("source", r.cfg.Source.Type),
 		zap.String("address", r.address()),
 		zap.Int64("next_height", next),
-		zap.String("out_dir", r.cfg.Scan.OutDir),
+		zap.String("data_dir", r.cfg.Scan.DataDir),
 		zap.Duration("poll", time.Duration(r.cfg.Scan.Poll)*time.Second),
 	)
 
@@ -146,7 +146,7 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 // far. The whole index is rewritten after each range; incremental updates are
 // deferred until a measurement demands them.
 func (r *Runner) writeIndex() error {
-	dir := index.Dir(r.cfg.Scan.OutDir)
+	dir := index.Dir(r.cfg.Scan.DataDir)
 	m, err := index.Build(dir, r.events)
 	if err != nil {
 		return fmt.Errorf("write index: %w", err)
@@ -179,7 +179,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	if err != nil {
 		return err
 	}
-	dir := scan.RangeDir(r.cfg.Scan.OutDir, from, to)
+	dir := scan.RangeDir(r.cfg.Scan.DataDir, from, to)
 	m, err := scan.Write(dir, res)
 	if err != nil {
 		return err

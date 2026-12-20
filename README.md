@@ -29,7 +29,7 @@ source:
   type: fixture
   dir: internal/source/testdata/blocks
 scan:
-  out_dir: /tmp/fxout
+  data_dir: /tmp/fxout
   depth: 11
 ```
 
@@ -52,7 +52,7 @@ Unknown keys are rejected.
 | `scan.start` | unset | height to begin from. Unset begins at genesis on a cold run and resumes above the last verified range on a warm one |
 | `scan.depth` | 100 | blocks in one range directory |
 | `scan.poll` | 30 | seconds between ranges |
-| `scan.out_dir` | `data` | where the ranges live |
+| `scan.data_dir` | `data` | where the ranges live |
 | `scan.verify` | true | re-read and check each range the daemon writes |
 | `scan.floor` | unset | height this run started from, checked by `verify-chain --floor` |
 
@@ -62,7 +62,7 @@ Environment overrides use the `LBRY_SCAN_` prefix, with `__` for nesting:
 
 ## What a range holds
 
-Each range is a directory named `%08d-%08d` under `scan.out_dir`, holding four
+Each range is a directory named `%08d-%08d` under `scan.data_dir`, holding four
 files. The daemon and the one-off `scan` both write through `scan.RangeDir`,
 because `verify-chain` reads the heights back out of the directory name.
 
@@ -86,7 +86,7 @@ file.
 
 ## What the index holds
 
-The daemon exports query views under `scan.out_dir/index`, rebuilt from every
+The daemon exports query views under `scan.data_dir/index`, rebuilt from every
 verified event after each range. The event log stays the source of truth; the
 views are derived and carry no new information.
 

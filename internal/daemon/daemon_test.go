@@ -25,7 +25,7 @@ func fixtureConfig(t *testing.T) *config.Config {
 	cfg.Scan.Start = 145000
 	cfg.Scan.Depth = 4
 	cfg.Scan.Poll = 1
-	cfg.Scan.OutDir = t.TempDir()
+	cfg.Scan.DataDir = t.TempDir()
 	cfg.Scan.Verify = true
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
 	return cfg
@@ -57,8 +57,8 @@ func TestRunWritesVerifiedRanges(t *testing.T) {
 
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.OutDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.OutDir) >= 145010 {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -91,7 +91,7 @@ func TestRunResumesFromLastRange(t *testing.T) {
 	// and produced a directory VerifiedRanges skips, so this test never resumed
 	// from anything: it silently fell through to the cold-start path and scanned
 	// only the tail of the fixture.
-	dir := scan.RangeDir(cfg.Scan.OutDir, 145000, 145003)
+	dir := scan.RangeDir(cfg.Scan.DataDir, 145000, 145003)
 	if _, err := scan.Write(dir, res); err != nil {
 		t.Fatal(err)
 	}
@@ -117,8 +117,8 @@ func TestRunResumesFromLastRange(t *testing.T) {
 
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.OutDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.OutDir) >= 145010 {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -151,7 +151,7 @@ func TestRunExportsIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := scan.Write(scan.RangeDir(cfg.Scan.OutDir, 145000, 145003), res); err != nil {
+	if _, err := scan.Write(scan.RangeDir(cfg.Scan.DataDir, 145000, 145003), res); err != nil {
 		t.Fatal(err)
 	}
 
@@ -169,8 +169,8 @@ func TestRunExportsIndex(t *testing.T) {
 	want := scan.RangeDirName(145004, 145007)
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.OutDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.OutDir) >= 145010 {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -188,7 +188,7 @@ func TestRunExportsIndex(t *testing.T) {
 
 	// The index directory must not disturb range discovery: its name does not
 	// parse as a range, so VerifiedRanges skips it.
-	ranges, err := scan.VerifiedRanges(cfg.Scan.OutDir)
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
 	if err != nil {
 		t.Fatalf("verified ranges: %v", err)
 	}
@@ -218,7 +218,7 @@ func TestRunExportsIndex(t *testing.T) {
 		t.Fatal("fixture ranges produced no events")
 	}
 
-	raw, err := os.ReadFile(index.ManifestPath(index.Dir(cfg.Scan.OutDir)))
+	raw, err := os.ReadFile(index.ManifestPath(index.Dir(cfg.Scan.DataDir)))
 	if err != nil {
 		t.Fatalf("read index manifest: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestRunExportsIndex(t *testing.T) {
 		t.Errorf("index coverage = [%d, %d], want [%d, %d]", m.From, m.To, wantFrom, wantTo)
 	}
 	for _, v := range m.Views {
-		data, err := os.ReadFile(filepath.Join(index.Dir(cfg.Scan.OutDir), v.File))
+		data, err := os.ReadFile(filepath.Join(index.Dir(cfg.Scan.DataDir), v.File))
 		if err != nil {
 			t.Fatalf("read view %s: %v", v.ID, err)
 		}
@@ -308,7 +308,7 @@ func TestRunRefusesMidHistoryStart(t *testing.T) {
 	cfg.Source.Type = "mempool"
 	cfg.Source.BaseURL = "http://127.0.0.1:1"
 	cfg.Scan.Start = 145000
-	cfg.Scan.OutDir = t.TempDir()
+	cfg.Scan.DataDir = t.TempDir()
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
 
 	lv, err := logging.New(cfg.Logging)
@@ -346,7 +346,7 @@ func TestRunRefusesBrokenChain(t *testing.T) {
 	cfg := config.Default()
 	cfg.Source.Type = "fixture"
 	cfg.Source.Dir = "../source/testdata/blocks"
-	cfg.Scan.OutDir = t.TempDir()
+	cfg.Scan.DataDir = t.TempDir()
 	cfg.Scan.Poll = 1
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
 
@@ -371,11 +371,11 @@ func TestRunRefusesBrokenChain(t *testing.T) {
 			t.Fatal(err)
 		}
 		name := fmt.Sprintf("%08d-%08d", r[0], r[1])
-		if _, err := scan.Write(filepath.Join(cfg.Scan.OutDir, name), res); err != nil {
+		if _, err := scan.Write(filepath.Join(cfg.Scan.DataDir, name), res); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.RemoveAll(filepath.Join(cfg.Scan.OutDir, "00145004-00145007")); err != nil {
+	if err := os.RemoveAll(filepath.Join(cfg.Scan.DataDir, "00145004-00145007")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -398,7 +398,7 @@ func TestRunRefusesChainBelowFloor(t *testing.T) {
 	cfg := config.Default()
 	cfg.Source.Type = "fixture"
 	cfg.Source.Dir = "../source/testdata/blocks"
-	cfg.Scan.OutDir = t.TempDir()
+	cfg.Scan.DataDir = t.TempDir()
 	cfg.Scan.Poll = 1
 	cfg.Scan.Floor = 145000
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
@@ -421,11 +421,11 @@ func TestRunRefusesChainBelowFloor(t *testing.T) {
 			t.Fatal(err)
 		}
 		name := fmt.Sprintf("%08d-%08d", r[0], r[1])
-		if _, err := scan.Write(filepath.Join(cfg.Scan.OutDir, name), res); err != nil {
+		if _, err := scan.Write(filepath.Join(cfg.Scan.DataDir, name), res); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.RemoveAll(filepath.Join(cfg.Scan.OutDir, "00145000-00145003")); err != nil {
+	if err := os.RemoveAll(filepath.Join(cfg.Scan.DataDir, "00145000-00145003")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -453,7 +453,7 @@ func TestColdStartBeginsAtGenesis(t *testing.T) {
 	cfg.Source.Type = "mempool"
 	cfg.Source.BaseURL = "http://127.0.0.1:1"
 	cfg.Scan.Start = -1
-	cfg.Scan.OutDir = t.TempDir()
+	cfg.Scan.DataDir = t.TempDir()
 
 	src, err := Source(cfg)
 	if err != nil {
