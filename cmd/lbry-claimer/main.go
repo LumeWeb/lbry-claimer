@@ -4,7 +4,7 @@
 //
 //	lbry-claimer [--config FILE]                 run the daemon (default)
 //	lbry-claimer daemon [--config FILE]         run the daemon
-//	lbry-claimer scan --from H [--to H] [--out DIR] [--config FILE]
+//	lbry-claimer scan --from H [--to H] [--data DIR] [--config FILE]
 //	lbry-claimer verify --dir DIR [--config FILE]
 //	lbry-claimer verify-chain --dir DIR [--floor HEIGHT] [--config FILE]
 package main
@@ -183,9 +183,9 @@ func newApp(stdout, stderr io.Writer) *cli.Command {
 			"which is the difference between contiguous and complete.\n\n" +
 			"With no subcommand, lbry-claimer runs the daemon, which follows the source\n" +
 			"tip and writes a range as blocks arrive.\n\n" +
-			"Configuration is an optional YAML file, then LBRY_SCAN_* environment\n" +
+			"Configuration is an optional YAML file, then LBRY_CLAIMER_* environment\n" +
 			"variables. Double underscores nest a key, so\n" +
-			"LBRY_SCAN_LOGGING__LEVEL=debug sets logging.level.",
+			"LBRY_CLAIMER_LOGGING__LEVEL=debug sets logging.level.",
 		Commands: []*cli.Command{
 			daemonCommand(),
 			scanCommand(),
@@ -233,7 +233,7 @@ func scanCommand() *cli.Command {
 			// render for an unset int. There is no default: --from is required.
 			&cli.Int64Flag{Name: "from", Usage: "first block height, inclusive (required)", HideDefault: true},
 			&cli.Int64Flag{Name: "to", Usage: "last block height, inclusive", DefaultText: "source tip"},
-			&cli.StringFlag{Name: "out", Usage: "where to write the range", DefaultText: "scan.out_dir"},
+			&cli.StringFlag{Name: "data", Usage: "where to write the range", DefaultText: "scan.data_dir"},
 		),
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			if !cmd.IsSet("from") {
@@ -347,9 +347,9 @@ func runScan(ctx context.Context, cfg *config.Config, lv logging.Leveled, cmd *c
 	if to < from {
 		return fmt.Errorf("--to %d is before --from %d", to, from)
 	}
-	out := cmd.String("out")
+	out := cmd.String("data")
 	if out == "" {
-		out = cfg.Scan.OutDir
+		out = cfg.Scan.DataDir
 	}
 
 	// A mid-history start would drop every spend of a claim created earlier,

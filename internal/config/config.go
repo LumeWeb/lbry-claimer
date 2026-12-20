@@ -35,9 +35,9 @@ type ScanConfig struct {
 	// Depth is how many blocks go into one range directory. It is not an
 	// offset from the tip: beginning near the tip would drop the spend state
 	// for claims created earlier.
-	Depth  int64  `yaml:"depth"`
-	Poll   int64  `yaml:"poll"`
-	OutDir string `yaml:"out_dir"`
+	Depth   int64  `yaml:"depth"`
+	Poll    int64  `yaml:"poll"`
+	DataDir string `yaml:"data_dir"`
 	// Verify re-reads and checks every range the daemon writes.
 	Verify bool `yaml:"verify"`
 	// Floor is the height this run started from, recorded so a later check can
@@ -55,12 +55,12 @@ func Default() *Config {
 			Retries: 4,
 		},
 		Scan: ScanConfig{
-			Start:  -1,
-			Depth:  100,
-			Poll:   30,
-			OutDir: "data",
-			Verify: true,
-			Floor:  -1,
+			Start:   -1,
+			Depth:   100,
+			Poll:    30,
+			DataDir: "data",
+			Verify:  true,
+			Floor:   -1,
 		},
 		Logging: logging.DefaultConfig(),
 	}
@@ -96,8 +96,8 @@ func (c *Config) Validate() error {
 	if c.Scan.Poll < 1 {
 		return fmt.Errorf("scan.poll: got %d, want >= 1 second", c.Scan.Poll)
 	}
-	if strings.TrimSpace(c.Scan.OutDir) == "" {
-		return fmt.Errorf("scan.out_dir: required")
+	if strings.TrimSpace(c.Scan.DataDir) == "" {
+		return fmt.Errorf("scan.data_dir: required")
 	}
 	if err := c.Logging.Validate(); err != nil {
 		return err

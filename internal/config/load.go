@@ -11,12 +11,12 @@ import (
 	"github.com/knadh/koanf/v2"
 )
 
-const defaultEnvPrefix = "LBRY_SCAN_"
+const defaultEnvPrefix = "LBRY_CLAIMER_"
 
 type LoadOptions struct {
 	// File is the optional YAML config path.
 	File string
-	// EnvPrefix is the environment variable prefix. Empty uses LBRY_SCAN_.
+	// EnvPrefix is the environment variable prefix. Empty uses LBRY_CLAIMER_.
 	EnvPrefix string
 	// Environ is the environment accessor. Empty uses os.Environ.
 	Environ func() []string
@@ -25,8 +25,8 @@ type LoadOptions struct {
 // Load reads defaults, then the optional YAML file, then environment
 // overrides. Environment variables use double underscores for nesting:
 //
-//	LBRY_SCAN_SOURCE__BASE_URL=https://example
-//	LBRY_SCAN_LOGGING__LEVEL=debug
+//	LBRY_CLAIMER_SOURCE__BASE_URL=https://example
+//	LBRY_CLAIMER_LOGGING__LEVEL=debug
 func Load(opts LoadOptions) (*Config, error) {
 	k := koanf.New(".")
 

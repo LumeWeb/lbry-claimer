@@ -16,7 +16,7 @@ import (
 func TestConfigPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	yaml := "version: 1\nsource:\n  type: mempool\n  base_url: https://yaml.example\nscan:\n  out_dir: /from/yaml\n  depth: 7\n"
+	yaml := "version: 1\nsource:\n  type: mempool\n  base_url: https://yaml.example\nscan:\n  data_dir: /from/yaml\n  depth: 7\n"
 	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -35,12 +35,12 @@ func TestConfigPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Source.BaseURL != "https://yaml.example" || cfg.Scan.Depth != 7 || cfg.Scan.OutDir != "/from/yaml" {
+	if cfg.Source.BaseURL != "https://yaml.example" || cfg.Scan.Depth != 7 || cfg.Scan.DataDir != "/from/yaml" {
 		t.Fatalf("yaml = %+v", cfg)
 	}
 
 	// Environment overrides the YAML file.
-	env := []string{"LBRY_SCAN_SOURCE__BASE_URL=https://env.example", "LBRY_SCAN_SCAN__DEPTH=3"}
+	env := []string{"LBRY_CLAIMER_SOURCE__BASE_URL=https://env.example", "LBRY_CLAIMER_SCAN__DEPTH=3"}
 	cfg, err = config.Load(config.LoadOptions{File: path, Environ: func() []string { return env }})
 	if err != nil {
 		t.Fatal(err)
@@ -51,8 +51,8 @@ func TestConfigPrecedence(t *testing.T) {
 	if cfg.Scan.Depth != 3 {
 		t.Fatalf("env did not override yaml depth: %d", cfg.Scan.Depth)
 	}
-	if cfg.Scan.OutDir != "/from/yaml" {
-		t.Fatalf("unset env key lost the yaml value: %q", cfg.Scan.OutDir)
+	if cfg.Scan.DataDir != "/from/yaml" {
+		t.Fatalf("unset env key lost the yaml value: %q", cfg.Scan.DataDir)
 	}
 }
 
@@ -246,7 +246,7 @@ func TestHelpRendersTrueDefaults(t *testing.T) {
 		},
 		{
 			args:    []string{"scan", "--help"},
-			mustAdd: []string{"(default: source tip)", "(default: scan.out_dir)"},
+			mustAdd: []string{"(default: source tip)", "(default: scan.data_dir)"},
 			mustNot: []string{"(default: 0)"},
 		},
 	}
