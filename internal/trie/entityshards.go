@@ -94,7 +94,13 @@ func entitySlot(name string, bits int) int {
 // manifest.
 func WriteEntityShards(dir string, events []chain.Event, winners map[string]Winner, height, trieHeight int64, tipHash string) (*EntityShardsManifest, error) {
 	rows, _ := groupEntities(events, winners)
+	return writeEntityShardsFile(dir, rows, height, trieHeight, tipHash)
+}
 
+// writeEntityShardsFile distributes the grouped rows across the slot files and
+// writes the shard manifest. A slot whose grouped bytes are unchanged since the
+// previous manifest keeps its existing file; the manifest is written last.
+func writeEntityShardsFile(dir string, rows []Entity, height, trieHeight int64, tipHash string) (*EntityShardsManifest, error) {
 	bySlot := make(map[int][]Entity)
 	for _, row := range rows {
 		slot := entitySlot(row.Name, entityShardBits)

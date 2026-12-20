@@ -86,7 +86,31 @@ func EntitiesManifestPath(dir string) string { return filepath.Join(dir, entitie
 // writes are atomic, and both files are world-readable like the other exports.
 func WriteEntities(dir string, events []chain.Event, winners map[string]Winner, height, trieHeight int64, tipHash string) (*EntitiesManifest, error) {
 	rows, claimCount := groupEntities(events, winners)
+	return writeEntitiesFile(dir, rows, claimCount, height, trieHeight, tipHash)
+}
 
+// WriteEntityViews groups events once and writes both entity views — the
+// entities file and its shard projection — bound to the same checkpoint state.
+// The commit window uses it so one range pays one grouping pass for both
+// outputs instead of two. Each view keeps the write order, manifest, and
+// atomicity it has when written alone; the bytes are identical either way,
+// pinned by TestWriteEntityViewsMatchesIndividualWrites.
+func WriteEntityViews(dir string, events []chain.Event, winners map[string]Winner, height, trieHeight int64, tipHash string) (*EntitiesManifest, *EntityShardsManifest, error) {
+	rows, claimCount := groupEntities(events, winners)
+	entities, err := writeEntitiesFile(dir, rows, claimCount, height, trieHeight, tipHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	shards, err := writeEntityShardsFile(dir, rows, height, trieHeight, tipHash)
+	if err != nil {
+		return entities, nil, err
+	}
+	return entities, shards, nil
+}
+
+// writeEntitiesFile marshals the grouped rows to entities.jsonl and writes its
+// manifest. The file is rewritten whole on every call.
+func writeEntitiesFile(dir string, rows []Entity, claimCount int, height, trieHeight int64, tipHash string) (*EntitiesManifest, error) {
 	var buf bytes.Buffer
 	for _, entity := range rows {
 		line, err := json.Marshal(entity)

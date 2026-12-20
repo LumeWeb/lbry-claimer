@@ -325,16 +325,12 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	if _, err := r.writeWinnersShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write winners shards: %w", errTrieCommit, err)
 	}
-	// The entity view follows the same window and uses the winner map this
-	// range just refreshed; a failure here is fatal like the rest of it.
-	if _, err := r.writeEntities(m.To, res.TipHash()); err != nil {
-		return fmt.Errorf("%w: write entities: %w", errTrieCommit, err)
-	}
-	// The reader-facing entity shard projection derives from the same verified
-	// events and winner map this range just committed; a failure here is fatal
-	// like the rest of the commit window.
-	if _, err := r.writeEntityShards(m.To, res.TipHash()); err != nil {
-		return fmt.Errorf("%w: write entity shards: %w", errTrieCommit, err)
+	// The entity view and its reader-facing shard projection derive from the
+	// same verified events and winner map this range just committed; grouping
+	// happens once for both outputs. A failure here is fatal like the rest of
+	// the commit window.
+	if _, _, err := r.writeEntityViews(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write entity views: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -705,4 +701,17 @@ func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.EntitySh
 	}
 	r.log.Info("entity shards written", zap.Int("names", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
 	return m, nil
+}
+
+// writeEntityViews groups the verified events once and writes the entity view
+// and its shard projection together, bound to the same checkpoint state. The
+// commit window uses this; the reconcile paths write the views separately
+// because they run once at start.
+func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesManifest, *trie.EntityShardsManifest, error) {
+	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, nil, fmt.Errorf("write entity views: %w", err)
+	}
+	r.log.Info("entity views written", zap.Int("names", em.NameCount), zap.Int("claims", em.ClaimCount), zap.Int("slots", len(sm.Slots)), zap.Int64("height", em.Height))
+	return em, sm, nil
 }

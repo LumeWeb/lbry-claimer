@@ -1280,3 +1280,83 @@ func TestEntityShardsBound(t *testing.T) {
 		t.Error("tampered slot reported unbound; the bound check should read only the manifest")
 	}
 }
+
+// TestWriteEntityViewsMatchesIndividualWrites pins that writing both entity
+// views in one grouped pass produces byte-identical files to writing them
+// separately. The commit window shares the grouping pass; this test is what
+// says sharing cannot change an output byte.
+func TestWriteEntityViewsMatchesIndividualWrites(t *testing.T) {
+	events := []chain.Event{
+		{Height: 1, TxID: "t1", Op: opClaimName, Name: "alpha", ClaimID: "a1", Amount: 10},
+		{Height: 2, TxID: "t2", Op: opUpdateClaim, Name: "alpha", ClaimID: "a1", Amount: 20},
+		{Height: 3, TxID: "t3", Op: opClaimName, Name: "beta", ClaimID: "b1", Amount: 5},
+		{Height: 4, TxID: "t4", Op: "support_claim", Name: "beta", ClaimID: "s1", Amount: 2},
+	}
+	winners := map[string]Winner{"alpha": {Name: "alpha", ClaimID: "a1"}}
+
+	splitDir := t.TempDir()
+	if _, err := WriteEntities(splitDir, events, winners, 100, 5, "tiphash"); err != nil {
+		t.Fatalf("WriteEntities: %v", err)
+	}
+	if _, err := WriteEntityShards(splitDir, events, winners, 100, 5, "tiphash"); err != nil {
+		t.Fatalf("WriteEntityShards: %v", err)
+	}
+
+	combinedDir := t.TempDir()
+	em, sm, err := WriteEntityViews(combinedDir, events, winners, 100, 5, "tiphash")
+	if err != nil {
+		t.Fatalf("WriteEntityViews: %v", err)
+	}
+	if em == nil || sm == nil {
+		t.Fatal("combined write returned a nil manifest")
+	}
+
+	splitFiles := walkTree(t, splitDir)
+	combinedFiles := walkTree(t, combinedDir)
+	if _, ok := splitFiles[filepath.Base(EntitiesPath(splitDir))]; !ok {
+		t.Fatal("separate write did not produce the entities file")
+	}
+	if _, ok := combinedFiles[filepath.Base(EntityShardsManifestPath(combinedDir))]; !ok {
+		t.Fatal("combined write did not produce the shard manifest")
+	}
+	if len(splitFiles) != len(combinedFiles) {
+		t.Fatalf("file counts differ: separate wrote %d files, combined wrote %d", len(splitFiles), len(combinedFiles))
+	}
+	for name, want := range splitFiles {
+		got, ok := combinedFiles[name]
+		if !ok {
+			t.Fatalf("combined write is missing %s", name)
+		}
+		if !bytes.Equal(want, got) {
+			t.Errorf("%s differs between separate and combined writes", name)
+		}
+	}
+}
+
+// walkTree maps every file under root to its bytes, keyed by relative path.
+func walkTree(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	files := make(map[string][]byte)
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		files[rel] = data
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return files
+}
