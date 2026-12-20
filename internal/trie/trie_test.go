@@ -333,6 +333,15 @@ func TestCommitmentIdentities(t *testing.T) {
 	if !strings.HasPrefix(winnersShardDomain, "lbry-winners/") {
 		t.Errorf("winners shards domain %q left the project namespace", winnersShardDomain)
 	}
+	if EntityShardsFormat != "lbry-entities-shards/1" {
+		t.Errorf("EntityShardsFormat = %q, want lbry-entities-shards/1", EntityShardsFormat)
+	}
+	if entitiesShardDomain != "lbry-entities/shards/1\n" {
+		t.Errorf("entitiesShardDomain = %q, want lbry-entities/shards/1\\n", entitiesShardDomain)
+	}
+	if !strings.HasPrefix(entitiesShardDomain, "lbry-entities/") {
+		t.Errorf("entity shards domain %q left the project namespace", entitiesShardDomain)
+	}
 }
 
 // TestWriteWinnersRoundTrip pins that a written winners file loads back with
@@ -895,4 +904,459 @@ func TestWinnerSlotDeterministic(t *testing.T) {
 			t.Errorf("slot for %q = %d, outside [0, %d)", name, s, 1<<shardBits)
 		}
 	}
+}
+
+func TestEntitySlotDeterministic(t *testing.T) {
+	for _, name := range []string{"", "alpha", "beta", fixtureName} {
+		s := entitySlot(name, entityShardBits)
+		if again := entitySlot(name, entityShardBits); s != again {
+			t.Errorf("slot for %q unstable: %d then %d", name, s, again)
+		}
+		if s < 0 || s >= 1<<entityShardBits {
+			t.Errorf("slot for %q = %d, outside [0, %d)", name, s, 1<<entityShardBits)
+		}
+	}
+}
+
+// TestWriteEntityShardsRoundTrip pins that a written entity shard set places
+// every entity row in the slot its name hashes to, lists exactly the occupied
+// slots with matching sha256 and row counts, keeps rows within a slot sorted by
+// name, carries the winner flag through grouping, and binds them to the
+// checkpoint state. Unoccupied slots get no file.
+func TestWriteEntityShardsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	events := []chain.Event{
+		{Height: 1, TxID: "t1", Vout: 0, Op: opClaimName, Name: "alpha", ClaimID: "a1", Amount: 10},
+		{Height: 2, TxID: "t2", Vout: 0, Op: opUpdateClaim, Name: "alpha", ClaimID: "a1", Amount: 10},
+		{Height: 3, TxID: "t3", Vout: 0, Op: opClaimName, Name: "beta", ClaimID: "b1", Amount: 20},
+		// A support is a bet on a claim, not a record of it: no row.
+		{Height: 4, TxID: "t4", Vout: 0, Op: "support_claim", Name: "beta", ClaimID: "b1", Amount: 5},
+		// An unresolved spend has nothing to attach to: dropped.
+		{Height: 5, TxID: "t5", Op: opClaimSpend, ClaimID: ""},
+		// A spend of a claim this coverage never saw created: dropped.
+		{Height: 6, TxID: "t6", Op: opClaimSpend, ClaimID: "orphan"},
+	}
+	winners := map[string]Winner{"alpha": {Name: "alpha", ClaimID: "a1", TxID: "t1", Vout: 0, Amount: 10}}
+	m, err := WriteEntityShards(dir, events, winners, 100, 5, "tiphash")
+	if err != nil {
+		t.Fatalf("WriteEntityShards: %v", err)
+	}
+	if m.Format != EntityShardsFormat || m.Height != 100 || m.TrieHeight != 5 || m.TipHash != "tiphash" || m.Bits != entityShardBits || m.Count != 2 {
+		t.Fatalf("manifest = %+v, want format %s height 100 trie height 5 tip tiphash bits %d count 2",
+			*m, EntityShardsFormat, entityShardBits)
+	}
+
+	occupied := make(map[int]bool, len(m.Slots))
+	for _, s := range m.Slots {
+		if occupied[s.Slot] {
+			t.Errorf("slot %d listed twice", s.Slot)
+		}
+		occupied[s.Slot] = true
+		data, err := os.ReadFile(filepath.Join(EntityShardsDir(dir), s.File))
+		if err != nil {
+			t.Fatalf("read shard %s: %v", s.File, err)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != s.SHA256 {
+			t.Errorf("shard %s hashes to %s, manifest says %s", s.File, got, s.SHA256)
+		}
+		count := 0
+		prevName := ""
+		dec := json.NewDecoder(bytes.NewReader(data))
+		for dec.More() {
+			var e Entity
+			if err := dec.Decode(&e); err != nil {
+				t.Fatalf("decode entity row in %s: %v", s.File, err)
+			}
+			count++
+			if want := entitySlot(e.Name, m.Bits); want != s.Slot {
+				t.Errorf("row %q hashes to slot %d but sits in slot %d", e.Name, want, s.Slot)
+			}
+			if count > 1 && e.Name < prevName {
+				t.Errorf("slot %d rows not sorted by name: %s after %s", s.Slot, e.Name, prevName)
+			}
+			prevName = e.Name
+			switch e.Name {
+			case "alpha":
+				if len(e.Claims) != 1 || e.Claims[0].ClaimID != "a1" || !e.Claims[0].Winner || len(e.Claims[0].Records) != 2 {
+					t.Errorf("alpha row = %+v, want one claim a1 flagged winner with two records", e.Claims)
+				}
+			case "beta":
+				if len(e.Claims) != 1 || e.Claims[0].ClaimID != "b1" || e.Claims[0].Winner {
+					t.Errorf("beta row = %+v, want one unflagged claim b1", e.Claims)
+				}
+			}
+		}
+		if count != s.Count {
+			t.Errorf("shard %s holds %d rows, manifest says %d", s.File, count, s.Count)
+		}
+	}
+
+	for _, name := range []string{"alpha", "beta"} {
+		if slot := entitySlot(name, entityShardBits); !occupied[slot] {
+			t.Errorf("name %q hashes to slot %d, manifest does not list it", name, slot)
+		}
+	}
+	for slot := 0; slot < 1<<entityShardBits; slot++ {
+		_, err := os.Stat(filepath.Join(EntityShardsDir(dir), entityShardFileName(slot)))
+		if occupied[slot] && err != nil {
+			t.Errorf("occupied slot %d has no file", slot)
+		}
+		if !occupied[slot] && err == nil {
+			t.Errorf("unoccupied slot %d has a file", slot)
+		}
+	}
+
+	for _, s := range m.Slots {
+		fi, err := os.Stat(filepath.Join(EntityShardsDir(dir), s.File))
+		if err != nil {
+			t.Fatalf("stat shard %s: %v", s.File, err)
+		}
+		if fi.Mode().Perm() != 0o644 {
+			t.Errorf("shard %s mode = %v, want 0644", s.File, fi.Mode().Perm())
+		}
+	}
+}
+
+// TestWriteEntityShardsPrunesUnoccupied pins that a rewrite removes the slot
+// files of slots whose last entity row left: the departed name's file is gone,
+// the manifest lists exactly the occupied slots of the new write, and the
+// departed name resolves to no entity while the kept one still does.
+func TestWriteEntityShardsPrunesUnoccupied(t *testing.T) {
+	dir := t.TempDir()
+	keepName := "alpha"
+	dropName := ""
+	for _, cand := range []string{"beta", "gamma", "delta", "epsilon"} {
+		if entitySlot(cand, entityShardBits) != entitySlot(keepName, entityShardBits) {
+			dropName = cand
+			break
+		}
+	}
+	if dropName == "" {
+		t.Fatal("no candidate name hashes to a slot distinct from the kept name")
+	}
+
+	first := []chain.Event{
+		{Height: 1, TxID: "t1", Vout: 0, Op: opClaimName, Name: keepName, ClaimID: "c1", Amount: 1},
+		{Height: 2, TxID: "t2", Vout: 0, Op: opClaimName, Name: dropName, ClaimID: "c2", Amount: 2},
+	}
+	if _, err := WriteEntityShards(dir, first, nil, 10, 3, "tip-a"); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	dropSlot := entitySlot(dropName, entityShardBits)
+	dropPath := filepath.Join(EntityShardsDir(dir), entityShardFileName(dropSlot))
+	if _, err := os.Stat(dropPath); err != nil {
+		t.Fatalf("departed name's slot file missing before second write: %v", err)
+	}
+
+	second := []chain.Event{
+		{Height: 1, TxID: "t1", Vout: 0, Op: opClaimName, Name: keepName, ClaimID: "c1", Amount: 1},
+	}
+	m2, err := WriteEntityShards(dir, second, nil, 20, 4, "tip-b")
+	if err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	for _, s := range m2.Slots {
+		if s.Slot == dropSlot {
+			t.Errorf("departed name's slot %d still listed in the manifest", s.Slot)
+		}
+	}
+	if _, err := os.Stat(dropPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("stale slot file survived the prune (stat err: %v)", err)
+	}
+	if e, ok, err := LookupEntity(dir, dropName); ok || err != nil {
+		t.Errorf("departed name must resolve to no entity, got entity=%+v ok=%v err=%v", e, ok, err)
+	}
+	if e, ok, err := LookupEntity(dir, keepName); !ok || err != nil || len(e.Claims) != 1 || e.Claims[0].ClaimID != "c1" {
+		t.Errorf("kept name must still resolve: entity=%+v ok=%v err=%v", e, ok, err)
+	}
+}
+
+// TestWriteEntityShardsSkipUnchanged pins what an unchanged rewrite does not
+// repair. A slot whose rows hash to the sha256 the previous manifest already
+// records keeps its existing file even when that file's bytes were tampered
+// with: the write skips it, and LookupEntity fails loudly on the sha256 check.
+// A deleted slot file is rewritten because the stat check fails, and a slot
+// whose rows changed is always rewritten.
+func TestWriteEntityShardsSkipUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	keepName := "alpha"
+	otherName := ""
+	for _, cand := range []string{"beta", "gamma", "delta", "epsilon"} {
+		if entitySlot(cand, entityShardBits) != entitySlot(keepName, entityShardBits) {
+			otherName = cand
+			break
+		}
+	}
+	if otherName == "" {
+		t.Fatal("no candidate name hashes to a slot distinct from alpha")
+	}
+	events := []chain.Event{
+		{Height: 1, TxID: "t1", Vout: 0, Op: opClaimName, Name: keepName, ClaimID: "c1", Amount: 1},
+		{Height: 2, TxID: "t2", Vout: 0, Op: opClaimName, Name: otherName, ClaimID: "c2", Amount: 2},
+	}
+	winners := map[string]Winner{otherName: {Name: otherName, ClaimID: "c2", TxID: "t2", Vout: 0, Amount: 2}}
+	if _, err := WriteEntityShards(dir, events, winners, 10, 3, "tip-a"); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	// Tamper with the kept name's slot file; its bytes no longer match what the
+	// manifest records.
+	keepPath := filepath.Join(EntityShardsDir(dir), entityShardFileName(entitySlot(keepName, entityShardBits)))
+	data, err := os.ReadFile(keepPath)
+	if err != nil {
+		t.Fatalf("read kept slot: %v", err)
+	}
+	data[0] ^= 0xFF
+	if err := os.WriteFile(keepPath, data, 0o644); err != nil {
+		t.Fatalf("tamper kept slot: %v", err)
+	}
+
+	// Rewrite the same state at a new checkpoint. The kept name's rows are
+	// unchanged, so its tampered file is skipped and lookup fails on the sha256.
+	if _, err := WriteEntityShards(dir, events, winners, 20, 4, "tip-b"); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	if _, _, err := LookupEntity(dir, keepName); err == nil {
+		t.Error("tampered slot accepted; an unchanged rewrite should not repair it")
+	}
+
+	// Delete the other name's slot file: the stat check fails, so the rewrite
+	// puts it back.
+	otherPath := filepath.Join(EntityShardsDir(dir), entityShardFileName(entitySlot(otherName, entityShardBits)))
+	if err := os.Remove(otherPath); err != nil {
+		t.Fatalf("remove other slot: %v", err)
+	}
+	if _, err := WriteEntityShards(dir, events, winners, 30, 5, "tip-c"); err != nil {
+		t.Fatalf("third write: %v", err)
+	}
+	e, ok, err := LookupEntity(dir, otherName)
+	if !ok || err != nil || len(e.Claims) != 1 || e.Claims[0].ClaimID != "c2" || !e.Claims[0].Winner {
+		t.Errorf("deleted slot must be rewritten: entity=%+v ok=%v err=%v", e, ok, err)
+	}
+
+	// A changed winner flag is always rewritten even though its file exists; the
+	// changed rewrite also repairs the tampered slot it replaces.
+	flipped := map[string]Winner{keepName: {Name: keepName, ClaimID: "c1", TxID: "t1", Vout: 0, Amount: 1}}
+	if _, err := WriteEntityShards(dir, events, flipped, 40, 6, "tip-d"); err != nil {
+		t.Fatalf("fourth write: %v", err)
+	}
+	e, ok, err = LookupEntity(dir, keepName)
+	if !ok || err != nil || !e.Claims[0].Winner {
+		t.Errorf("changed row must be rewritten: entity=%+v ok=%v err=%v", e, ok, err)
+	}
+	e, ok, err = LookupEntity(dir, otherName)
+	if !ok || err != nil || e.Claims[0].Winner {
+		t.Errorf("departed winner flag must be gone: entity=%+v ok=%v err=%v", e, ok, err)
+	}
+}
+
+// TestLookupEntity pins that a reader finds each entity row through its hashed
+// slot, sees no entity for an absent name without an error, and never trusts a
+// tampered slot file: flipping one byte makes the sha256 check fire instead of
+// returning altered rows. A missing slot file is an error too.
+func TestLookupEntity(t *testing.T) {
+	dir := t.TempDir()
+	events := []chain.Event{
+		{Height: 1, TxID: "t1", Vout: 0, Op: opClaimName, Name: "alpha", ClaimID: "a1", Amount: 10},
+		{Height: 2, TxID: "t2", Vout: 0, Op: opUpdateClaim, Name: "alpha", ClaimID: "a1", Amount: 10},
+		{Height: 3, TxID: "t3", Vout: 0, Op: opClaimName, Name: "beta", ClaimID: "b1", Amount: 20},
+	}
+	m, err := WriteEntityShards(dir, events, nil, 100, 5, "tiphash")
+	if err != nil {
+		t.Fatalf("WriteEntityShards: %v", err)
+	}
+
+	want := map[string]struct{ claims, records int }{"alpha": {1, 2}, "beta": {1, 1}}
+	for name, w := range want {
+		got, ok, err := LookupEntity(dir, name)
+		if err != nil || !ok {
+			t.Errorf("LookupEntity(%q) = (%+v, %v, %v), want found without error", name, got, ok, err)
+			continue
+		}
+		if got.Name != name {
+			t.Errorf("LookupEntity(%q) returned entity for %q", name, got.Name)
+		}
+		if len(got.Claims) != w.claims {
+			t.Errorf("LookupEntity(%q) claims = %d, want %d", name, len(got.Claims), w.claims)
+			continue
+		}
+		if len(got.Claims[0].Records) != w.records {
+			t.Errorf("LookupEntity(%q) records = %d, want %d", name, len(got.Claims[0].Records), w.records)
+		}
+		if got.Claims[0].Winner {
+			t.Errorf("LookupEntity(%q) flagged a winner with no winners map", name)
+		}
+	}
+	if _, ok, err := LookupEntity(dir, "no-such-name"); err != nil || ok {
+		t.Errorf("LookupEntity(absent) = (%v, %v), want not found without error", ok, err)
+	}
+
+	// Tamper with the first listed slot: a lookup that resolves to it must fail.
+	first := m.Slots[0]
+	tampered := ""
+	for _, name := range []string{"alpha", "beta"} {
+		if entitySlot(name, m.Bits) == first.Slot {
+			tampered = name
+			break
+		}
+	}
+	if tampered == "" {
+		t.Fatal("no written name hashes to the first listed slot")
+	}
+	path := filepath.Join(EntityShardsDir(dir), first.File)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read shard %s: %v", first.File, err)
+	}
+	data[0] ^= 0xFF
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LookupEntity(dir, tampered); err == nil {
+		t.Error("tampered shard accepted; sha256 check did not fire")
+	}
+
+	// A missing slot file is an error too, not a silent no-entity.
+	if len(m.Slots) > 1 {
+		second := m.Slots[1]
+		missing := ""
+		for _, name := range []string{"alpha", "beta"} {
+			if entitySlot(name, m.Bits) == second.Slot {
+				missing = name
+				break
+			}
+		}
+		if missing == "" {
+			t.Fatal("no written name hashes to the second listed slot")
+		}
+		if err := os.Remove(filepath.Join(EntityShardsDir(dir), second.File)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LookupEntity(dir, missing); err == nil {
+			t.Error("missing shard accepted; want a read error")
+		}
+	}
+}
+
+// TestEntityShardsBound pins the manifest-only bound check for the entity shard
+// set: a freshly written set is bound, any checkpoint component mismatch is not,
+// and a missing manifest is not. A tampered slot file stays bound — the check
+// reads only the manifest, and LookupEntity catches that tampering per fetch
+// instead.
+func TestEntityShardsBound(t *testing.T) {
+	dir := t.TempDir()
+	events := []chain.Event{{Height: 1, TxID: "t1", Vout: 0, Op: opClaimName, Name: "alpha", ClaimID: "a1"}}
+	m, err := WriteEntityShards(dir, events, nil, 10, 3, "tip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !EntityShardsBound(dir, 10, 3, "tip") {
+		t.Error("freshly written shards reported unbound")
+	}
+	if EntityShardsBound(dir, 11, 3, "tip") {
+		t.Error("height mismatch reported bound")
+	}
+	if EntityShardsBound(dir, 10, 4, "tip") {
+		t.Error("trie height mismatch reported bound")
+	}
+	if EntityShardsBound(dir, 10, 3, "other") {
+		t.Error("tip hash mismatch reported bound")
+	}
+	if EntityShardsBound(t.TempDir(), 10, 3, "tip") {
+		t.Error("missing manifest reported bound")
+	}
+
+	path := filepath.Join(EntityShardsDir(dir), m.Slots[0].File)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[0] ^= 0xFF
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !EntityShardsBound(dir, 10, 3, "tip") {
+		t.Error("tampered slot reported unbound; the bound check should read only the manifest")
+	}
+}
+
+// TestWriteEntityViewsMatchesIndividualWrites pins that writing both entity
+// views in one grouped pass produces byte-identical files to writing them
+// separately. The commit window shares the grouping pass; this test is what
+// says sharing cannot change an output byte.
+func TestWriteEntityViewsMatchesIndividualWrites(t *testing.T) {
+	events := []chain.Event{
+		{Height: 1, TxID: "t1", Op: opClaimName, Name: "alpha", ClaimID: "a1", Amount: 10},
+		{Height: 2, TxID: "t2", Op: opUpdateClaim, Name: "alpha", ClaimID: "a1", Amount: 20},
+		{Height: 3, TxID: "t3", Op: opClaimName, Name: "beta", ClaimID: "b1", Amount: 5},
+		{Height: 4, TxID: "t4", Op: "support_claim", Name: "beta", ClaimID: "s1", Amount: 2},
+	}
+	winners := map[string]Winner{"alpha": {Name: "alpha", ClaimID: "a1"}}
+
+	splitDir := t.TempDir()
+	if _, err := WriteEntities(splitDir, events, winners, 100, 5, "tiphash"); err != nil {
+		t.Fatalf("WriteEntities: %v", err)
+	}
+	if _, err := WriteEntityShards(splitDir, events, winners, 100, 5, "tiphash"); err != nil {
+		t.Fatalf("WriteEntityShards: %v", err)
+	}
+
+	combinedDir := t.TempDir()
+	em, sm, err := WriteEntityViews(combinedDir, events, winners, 100, 5, "tiphash")
+	if err != nil {
+		t.Fatalf("WriteEntityViews: %v", err)
+	}
+	if em == nil || sm == nil {
+		t.Fatal("combined write returned a nil manifest")
+	}
+
+	splitFiles := walkTree(t, splitDir)
+	combinedFiles := walkTree(t, combinedDir)
+	if _, ok := splitFiles[filepath.Base(EntitiesPath(splitDir))]; !ok {
+		t.Fatal("separate write did not produce the entities file")
+	}
+	if _, ok := combinedFiles[filepath.Base(EntityShardsManifestPath(combinedDir))]; !ok {
+		t.Fatal("combined write did not produce the shard manifest")
+	}
+	if len(splitFiles) != len(combinedFiles) {
+		t.Fatalf("file counts differ: separate wrote %d files, combined wrote %d", len(splitFiles), len(combinedFiles))
+	}
+	for name, want := range splitFiles {
+		got, ok := combinedFiles[name]
+		if !ok {
+			t.Fatalf("combined write is missing %s", name)
+		}
+		if !bytes.Equal(want, got) {
+			t.Errorf("%s differs between separate and combined writes", name)
+		}
+	}
+}
+
+// walkTree maps every file under root to its bytes, keyed by relative path.
+func walkTree(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	files := make(map[string][]byte)
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		files[rel] = data
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return files
 }

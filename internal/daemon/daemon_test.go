@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1199,6 +1201,158 @@ func TestRunWritesWinnerShards(t *testing.T) {
 	}
 	if got != winners[spendsName] {
 		t.Errorf("rebuilt lookup for %q = %+v, want %+v", spendsName, got, winners[spendsName])
+	}
+}
+
+// TestRunWritesEntityShards runs the daemon over the spends fixture and pins
+// that the sharded entity view lands in the trie directory: bound to the last
+// checkpoint, self-consistent with entities.jsonl, every entity reachable
+// through its hashed slot with the same rows, no unlisted file surviving in the
+// shards directory, and a rebuild when the shard manifest is deleted.
+func TestRunWritesEntityShards(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	// First run: scan the window; shard files and the manifest land in the trie
+	// directory beside entities.jsonl.
+	runToTip(New(cfg, lv.Logger, src))
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := ranges[len(ranges)-1]
+	trieDir := trie.Dir(cfg.Scan.DataDir)
+
+	md, err := os.ReadFile(trie.EntityShardsManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read entity shards manifest: %v", err)
+	}
+	var m trie.EntityShardsManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		t.Fatalf("decode entity shards manifest: %v", err)
+	}
+	// The manifest binds to the last checkpoint; counts are self-consistent with
+	// entities.jsonl, never hardcoded.
+	if m.Format != trie.EntityShardsFormat || m.Height != last.To || m.TipHash != last.Manifest.TipHash {
+		t.Fatalf("entity shards manifest = %+v, want format %s height %d tip %s",
+			m, trie.EntityShardsFormat, last.To, last.Manifest.TipHash)
+	}
+	if m.TrieHeight != int64(spendsTip-spendsFrom+1) {
+		t.Fatalf("entity shards manifest trie height = %d, want %d", m.TrieHeight, spendsTip-spendsFrom+1)
+	}
+	fileData, err := os.ReadFile(trie.EntitiesPath(trieDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entities := make(map[string]trie.Entity)
+	for dec := json.NewDecoder(bytes.NewReader(fileData)); dec.More(); {
+		var e trie.Entity
+		if err := dec.Decode(&e); err != nil {
+			t.Fatalf("decode entities row: %v", err)
+		}
+		entities[e.Name] = e
+	}
+	if m.Count != len(entities) {
+		t.Fatalf("shards manifest count = %d, entities file holds %d rows", m.Count, len(entities))
+	}
+	if m.Bits <= 0 || m.Bits > 16 {
+		t.Fatalf("shards manifest bits = %d, outside sane range", m.Bits)
+	}
+
+	// Every entity is reachable through its hashed slot with the same rows.
+	for name, wantEntity := range entities {
+		got, ok, err := trie.LookupEntity(trieDir, name)
+		if err != nil || !ok || !reflect.DeepEqual(got, wantEntity) {
+			t.Errorf("LookupEntity(%q) = (%+v, %v, %v), want %+v", name, got, ok, err, wantEntity)
+		}
+	}
+
+	// Slot files exist exactly where the manifest lists them and each hashes to
+	// its entry. The directory is walked instead of slot names guessed, so the
+	// test never hardcodes the writer's file naming; dot-prefixed entries are
+	// transient writer temps, not shards.
+	listed := make(map[string]bool, len(m.Slots))
+	for _, s := range m.Slots {
+		listed[s.File] = true
+		data, err := os.ReadFile(filepath.Join(trie.EntityShardsDir(trieDir), s.File))
+		if err != nil {
+			t.Fatalf("read shard %s: %v", s.File, err)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != s.SHA256 {
+			t.Errorf("shard %s hashes to %s, manifest says %s", s.File, got, s.SHA256)
+		}
+	}
+	entries, err := os.ReadDir(trie.EntityShardsDir(trieDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if !listed[e.Name()] {
+			t.Errorf("unlisted file %s survives in the shards directory", e.Name())
+		}
+	}
+
+	// Delete the manifest and restart: the daemon must rebuild the shards from
+	// verified coverage rather than fail or export nothing. entities.jsonl is
+	// left intact, so this also proves shard reconcile runs on loaded state.
+	if err := os.Remove(trie.EntityShardsManifestPath(trieDir)); err != nil {
+		t.Fatal(err)
+	}
+	src2, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src2))
+
+	if !trie.EntityShardsBound(trieDir, last.To, int64(spendsTip-spendsFrom+1), last.Manifest.TipHash) {
+		t.Fatal("rebuilt entity shards are not bound to the checkpoint")
+	}
+	for name, wantEntity := range entities {
+		got, ok, err := trie.LookupEntity(trieDir, name)
+		if err != nil || !ok || !reflect.DeepEqual(got, wantEntity) {
+			t.Fatalf("LookupEntity(%q) after rebuild = (%+v, %v, %v), want %+v", name, got, ok, err, wantEntity)
+		}
 	}
 }
 
