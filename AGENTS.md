@@ -109,8 +109,10 @@ demands it, and say which.
 
 ## Open decisions
 
-- **Genesis versus a floor anchor.** The cold run starts at genesis, which makes
-  the cost of a genesis fixture real: about 2.25M blocks.
+- **Genesis versus a floor anchor.** The cold run begins at genesis; there is no
+  floor anchor. Beginning at genesis is what closes the gap between contiguous
+  and complete, so the roughly 2.25M-block cost is accepted as the price of a
+  complete chain.
 - **Startup cost.** The daemon re-verifies every range on disk at start, which
   is O(ranges) per start. An append-only verified-range index would remove that
   cost but become a second source of truth beside the ranges, so it stays
