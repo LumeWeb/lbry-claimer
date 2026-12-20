@@ -70,9 +70,13 @@ func TestConfigMissingFile(t *testing.T) {
 // returns no error for a bad command line, which would exit 0.
 func TestCommandsAreDispatched(t *testing.T) {
 	app := newApp(io.Discard, io.Discard)
-	for _, name := range []string{"daemon", "scan", "verify", "verify-chain"} {
-		if !knownCommand(app, name) {
-			t.Errorf("%q is not a command", name)
+	if !knownCommand(app, "daemon") {
+		t.Error("daemon is not a command")
+	}
+	// The surface is producer-only: the one-off runs and checks were removed.
+	for _, name := range []string{"scan", "verify", "verify-chain"} {
+		if knownCommand(app, name) {
+			t.Errorf("%q should no longer be a command", name)
 		}
 	}
 	for _, name := range []string{"help", "-h", "--help"} {
@@ -89,23 +93,12 @@ func TestCommandsAreDispatched(t *testing.T) {
 }
 
 // TestUnknownCommandExitsTwo pins the code a caller sees for a command that
-// does not exist. Zero would read as success.
+// does not exist. Zero would read as success. The removed commands are in the
+// list: they must now be rejected the same way as any other unknown name.
 func TestUnknownCommandExitsTwo(t *testing.T) {
-	if code := runMain([]string{"bogus"}); code != exitUsage {
-		t.Fatalf("runMain(bogus) = %d, want %d", code, exitUsage)
-	}
-}
-
-// TestMissingRequiredFlagsExitTwo pins the code for a subcommand run without
-// the flags it cannot work without.
-func TestMissingRequiredFlagsExitTwo(t *testing.T) {
-	for _, args := range [][]string{
-		{"scan"},
-		{"verify"},
-		{"verify-chain"},
-	} {
-		if code := runMain(args); code != exitUsage {
-			t.Errorf("runMain(%v) = %d, want %d", args, code, exitUsage)
+	for _, name := range []string{"bogus", "scan", "verify", "verify-chain"} {
+		if code := runMain([]string{name}); code != exitUsage {
+			t.Fatalf("runMain(%s) = %d, want %d", name, code, exitUsage)
 		}
 	}
 }
@@ -139,8 +132,8 @@ func TestLeadingHelpListsCommands(t *testing.T) {
 		}
 	}
 	// The root command must be reachable, which is what lists the commands.
-	if app.Command("daemon") == nil || app.Command("scan") == nil {
-		t.Error("subcommands missing from the app")
+	if app.Command("daemon") == nil {
+		t.Error("daemon missing from the app")
 	}
 }
 
@@ -175,23 +168,13 @@ func TestUnknownLeadingFlagStillFails(t *testing.T) {
 	}
 }
 
-// TestEverySubcommandHonorsConfig pins that a broken config file fails the
-// same way on every subcommand. verify used to skip config entirely, so it
-// exited 0 while daemon exited 1 on the same file, and verify-chain read config
-// only in the branch where --floor was absent, giving 1 without it and 0 with.
-func TestEverySubcommandHonorsConfig(t *testing.T) {
+// TestDaemonHonorsConfig pins that the daemon reads its config before it does
+// anything else: a broken config file fails the run rather than being skipped.
+func TestDaemonHonorsConfig(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent.yaml")
-	for _, args := range [][]string{
-		{"daemon", "--config", missing},
-		{"scan", "--from", "1", "--config", missing},
-		{"verify", "--dir", t.TempDir(), "--config", missing},
-		{"verify-chain", "--dir", t.TempDir(), "--config", missing},
-		{"verify-chain", "--dir", t.TempDir(), "--floor", "1", "--config", missing},
-	} {
-		var out, errb bytes.Buffer
-		if code := runMainWriters(args, &out, &errb); code != 1 {
-			t.Errorf("runMain(%v) = %d, want 1 for a missing config", args, code)
-		}
+	var out, errb bytes.Buffer
+	if code := runMainWriters([]string{"daemon", "--config", missing}, &out, &errb); code != 1 {
+		t.Errorf("runMain(daemon --config missing) = %d, want 1; stderr: %s", code, errb.String())
 	}
 }
 
@@ -220,71 +203,26 @@ func TestHelpListsCommandsInOutput(t *testing.T) {
 		if !strings.Contains(got, appName) {
 			t.Errorf("runMain(%v) output does not name the program: %q", args, got)
 		}
-		for _, name := range []string{"daemon", "scan", "verify", "verify-chain"} {
-			if !strings.Contains(got, name) {
-				t.Errorf("runMain(%v) output is missing %q", args, name)
-			}
-		}
-	}
-}
-
-// TestHelpRendersTrueDefaults pins that the help text states the real default.
-// urfave renders "(default: 0)" for any unset int flag, which is wrong here:
-// --floor falls back to scan.floor and --to falls back to the source tip.
-// DefaultText overrides that rendering, and HideDefault drops it where there
-// is no default at all.
-func TestHelpRendersTrueDefaults(t *testing.T) {
-	cases := []struct {
-		args    []string
-		mustAdd []string
-		mustNot []string
-	}{
-		{
-			args:    []string{"verify-chain", "--help"},
-			mustAdd: []string{"(default: scan.floor)"},
-			mustNot: []string{"(default: 0)"},
-		},
-		{
-			args:    []string{"scan", "--help"},
-			mustAdd: []string{"(default: source tip)", "(default: scan.data_dir)"},
-			mustNot: []string{"(default: 0)"},
-		},
-	}
-	for _, c := range cases {
-		var out, errb bytes.Buffer
-		if code := runMainWriters(c.args, &out, &errb); code != 0 {
-			t.Errorf("runMain(%v) = %d, want 0", c.args, code)
-		}
-		got := out.String()
-		for _, want := range c.mustAdd {
-			if !strings.Contains(got, want) {
-				t.Errorf("runMain(%v) help missing %q", c.args, want)
-			}
-		}
-		for _, bad := range c.mustNot {
-			if strings.Contains(got, bad) {
-				t.Errorf("runMain(%v) help contains %q, which is not the real default", c.args, bad)
-			}
+		if !strings.Contains(got, "daemon") {
+			t.Errorf("runMain(%v) output is missing the daemon command", args)
 		}
 	}
 }
 
 // TestSplitCommandFindsTheSubcommand pins that a shared flag written before the
-// subcommand does not hide the subcommand. urfave parses everything before the
-// subcommand against the root command, which defines none of our flags, so the
-// dispatcher used to see a leading flag and prepend "daemon", turning
-// "lbry-claimer --config prod.yaml scan --from 1" into a daemon invocation with an
-// unknown --from.
+// subcommand does not hide it. urfave parses everything before the subcommand
+// against the root command, which defines none of our flags, so the dispatcher
+// used to see a leading flag and prepend "daemon", doubling the command name.
 func TestSplitCommandFindsTheSubcommand(t *testing.T) {
 	app := newApp(io.Discard, io.Discard)
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"scan", "--from", "1"}, "scan"},
-		{[]string{"--config", "/nope.yaml", "scan", "--from", "1"}, "scan"},
-		{[]string{"--log-format", "json", "verify", "--dir", "/tmp/x"}, "verify"},
-		{[]string{"--config=/nope.yaml", "verify-chain", "--dir", "/tmp/x"}, "verify-chain"},
+		{[]string{"daemon"}, "daemon"},
+		{[]string{"--config", "/nope.yaml", "daemon"}, "daemon"},
+		{[]string{"--log-format", "json", "daemon"}, "daemon"},
+		{[]string{"--config=/nope.yaml", "daemon"}, "daemon"},
 		{[]string{"--config", "/nope.yaml"}, ""},
 		{[]string{"--help"}, ""},
 		{nil, ""},
@@ -300,11 +238,9 @@ func TestSplitCommandFindsTheSubcommand(t *testing.T) {
 // config file is a run failure, so exit 1 means --config was accepted and
 // parsed; exit 2 would mean the parser never saw the subcommand.
 func TestSharedFlagsBeforeSubcommand(t *testing.T) {
-	dir := t.TempDir()
 	for _, args := range [][]string{
-		{"--config", "/nonexistent.yaml", "verify", "--dir", dir},
-		{"verify", "--config", "/nonexistent.yaml", "--dir", dir},
-		{"--config", "/nonexistent.yaml", "verify-chain", "--dir", dir},
+		{"--config", "/nonexistent.yaml", "daemon"},
+		{"daemon", "--config", "/nonexistent.yaml"},
 	} {
 		var err strings.Builder
 		if code := runMainWriters(args, io.Discard, &err); code != 1 {
