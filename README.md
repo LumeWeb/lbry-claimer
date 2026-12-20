@@ -84,6 +84,28 @@ differ, so a header root can never be mistaken for an event root.
 header. It is what links one range to the next without parsing every header
 file.
 
+## What the index holds
+
+The daemon exports query views under `scan.out_dir/index`, rebuilt from every
+verified event after each range. The event log stays the source of truth; the
+views are derived and carry no new information.
+
+- `name.jsonl` — every event that carries a name, ordered by name, then height,
+  then transaction ID.
+- `claim_id.jsonl` — every event that carries a claim ID, ordered by claim ID,
+  then height, then transaction ID.
+- `tx.jsonl` — every event, ordered by transaction ID, then output, then height.
+- `manifest.json` — format, coverage, event count, and one entry per view with
+  its file, row count, and root. Written last, after the view files.
+
+Each view root is SHA-256 over a domain separator and the exact view lines.
+The separators differ, so one view root can never be mistaken for another. The
+index directory is named `index`, which does not parse as a range, so the range
+walk skips it.
+
+The whole index is rewritten after each range. Incremental updates are not
+built.
+
 ## What verification checks
 
 `verify` re-reads one range and checks it against itself:
@@ -117,8 +139,8 @@ and every proof is checked individually, but nothing commits to the set as a
 whole.
 
 Claim values are digested, not stored. An event carries `value_len` and
-`value_sha256`; the metadata itself is never decoded. A name or content view
-built later needs that metadata back.
+`value_sha256`; the metadata itself is never decoded. The built-in views do not
+need it, but a later content view does.
 
 A spend of a claim created before the range produces no event at all rather than
 an error. That is why `scan --from` refuses a height above 1 unless a verified
@@ -140,6 +162,7 @@ quietly vanish from the event log.
     internal/claim     claim script parsing and the spend index
     internal/config    typed configuration and layered loading
     internal/daemon    the loop
+    internal/index     query views over the event log
     internal/logging   zap
     internal/scan      the output contract, roots, proofs, and verifier
     internal/source    the mempool client and the fixture reader

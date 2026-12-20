@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"go.lumeweb.com/lbry-claimer/internal/config"
+	"go.lumeweb.com/lbry-claimer/internal/index"
 	"go.lumeweb.com/lbry-claimer/internal/logging"
 	"go.lumeweb.com/lbry-claimer/internal/scan"
 	"go.uber.org/zap"
@@ -129,6 +131,123 @@ func TestRunResumesFromLastRange(t *testing.T) {
 		case <-time.After(20 * time.Millisecond):
 		case <-deadline:
 			t.Fatal("daemon did not reach the fixture tip after resume")
+		}
+	}
+}
+
+// TestRunExportsIndex checks the daemon exports the query views beside the
+// ranges. The index must cover the seeded events and the ranges the daemon
+// scans, and its directory must not disturb range discovery.
+func TestRunExportsIndex(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Scan.Start = -1
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-write one verified range so the resume path seeds events into the
+	// index as well.
+	res, err := scan.New(src).Scan(context.Background(), 145000, 145003)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scan.Write(scan.RangeDir(cfg.Scan.OutDir, 145000, 145003), res); err != nil {
+		t.Fatal(err)
+	}
+
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
+
+	want := scan.RangeDirName(145004, 145007)
+	deadline := time.After(15 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.OutDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.OutDir) >= 145010 {
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon stopped before the tip: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("daemon did not reach the fixture tip")
+		}
+	}
+
+	// The index directory must not disturb range discovery: its name does not
+	// parse as a range, so VerifiedRanges skips it.
+	ranges, err := scan.VerifiedRanges(cfg.Scan.OutDir)
+	if err != nil {
+		t.Fatalf("verified ranges: %v", err)
+	}
+	if len(ranges) != 3 {
+		t.Fatalf("verified ranges = %d, want 3", len(ranges))
+	}
+
+	// The expected totals come from the ranges on disk, not hardcoded counts.
+	var wantCount int
+	var wantFrom, wantTo int64 = -1, -1
+	for _, rg := range ranges {
+		evs, err := scan.ReadEvents(rg.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCount += len(evs)
+		for _, ev := range evs {
+			if wantFrom < 0 || ev.Height < wantFrom {
+				wantFrom = ev.Height
+			}
+			if ev.Height > wantTo {
+				wantTo = ev.Height
+			}
+		}
+	}
+	if wantCount == 0 {
+		t.Fatal("fixture ranges produced no events")
+	}
+
+	raw, err := os.ReadFile(index.ManifestPath(index.Dir(cfg.Scan.OutDir)))
+	if err != nil {
+		t.Fatalf("read index manifest: %v", err)
+	}
+	var m index.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal index manifest: %v", err)
+	}
+	if m.Format != index.Format {
+		t.Errorf("index format = %q, want %q", m.Format, index.Format)
+	}
+	if m.EventCount != wantCount {
+		t.Errorf("index event_count = %d, want %d", m.EventCount, wantCount)
+	}
+	if m.From != wantFrom || m.To != wantTo {
+		t.Errorf("index coverage = [%d, %d], want [%d, %d]", m.From, m.To, wantFrom, wantTo)
+	}
+	for _, v := range m.Views {
+		data, err := os.ReadFile(filepath.Join(index.Dir(cfg.Scan.OutDir), v.File))
+		if err != nil {
+			t.Fatalf("read view %s: %v", v.ID, err)
+		}
+		lines := 0
+		for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+			if line != "" {
+				lines++
+			}
+		}
+		if lines != v.Count {
+			t.Errorf("view %s has %d lines, manifest says %d", v.ID, lines, v.Count)
 		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/config"
+	"go.lumeweb.com/lbry-claimer/internal/index"
 	"go.lumeweb.com/lbry-claimer/internal/scan"
 	"go.lumeweb.com/lbry-claimer/internal/source"
 	"go.uber.org/zap"
@@ -23,6 +24,9 @@ type Runner struct {
 	log  *zap.Logger
 	src  source.BlockSource
 	scan *scan.Scanner
+	// events is every verified event seen so far, accumulated for the index.
+	// The seeded range events and each new range's events are appended here.
+	events []chain.Event
 }
 
 func New(cfg *config.Config, log *zap.Logger, src source.BlockSource) *Runner {
@@ -133,7 +137,26 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 		events = append(events, ev...)
 	}
 	r.scan.Seed(events)
+	r.events = append(r.events, events...)
 	r.log.Info("seeded spend state", zap.Int("events", len(events)), zap.Int64("before_height", next))
+	return r.writeIndex()
+}
+
+// writeIndex exports the query views from every verified event accumulated so
+// far. The whole index is rewritten after each range; incremental updates are
+// deferred until a measurement demands them.
+func (r *Runner) writeIndex() error {
+	dir := index.Dir(r.cfg.Scan.OutDir)
+	m, err := index.Build(dir, r.events)
+	if err != nil {
+		return fmt.Errorf("write index: %w", err)
+	}
+	r.log.Info("index written",
+		zap.Int("events", m.EventCount),
+		zap.Int64("from", m.From),
+		zap.Int64("to", m.To),
+		zap.String("dir", dir),
+	)
 	return nil
 }
 
@@ -175,6 +198,13 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 			return fmt.Errorf("verify %s: %w", dir, err)
 		}
 		r.log.Info("range verified", zap.String("dir", dir), zap.String("event_root", m.EventRoot))
+	}
+	r.events = append(r.events, res.Events...)
+	if err := r.writeIndex(); err != nil {
+		// The range is already on disk. Drop the unindexed events so a retry
+		// of the same height does not duplicate them in the next build.
+		r.events = r.events[:len(r.events)-len(res.Events)]
+		return err
 	}
 	*next = m.To + 1
 	return nil
