@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"go.lumeweb.com/lbry-claimer/internal/chain"
+	"go.lumeweb.com/lbry-claimer/internal/claim"
+	"go.lumeweb.com/lbry-claimer/internal/source"
 )
 
 // TestWriteValuesRoundTrip exercises the record walk directly: valued events
@@ -71,6 +73,58 @@ func TestWriteValuesRoundTrip(t *testing.T) {
 	bumped := &Manifest{ValueCount: count + 1, ValueRoot: root}
 	if err := verifyValues(path, bumped); err == nil || !strings.Contains(err.Error(), "manifest says") {
 		t.Errorf("wrong count: err = %v, want count mismatch", err)
+	}
+}
+
+// TestFixtureClaimValuesDecode is an adaptation: the reference decoder carried
+// no fixture-based test, and real payloads are the material era handling has to
+// survive. Every valued event in both bundled fixtures must decode to a status
+// other than malformed; values without content sources still count as decoded.
+// It lives here because fixture scanning lives in this package.
+func TestFixtureClaimValuesDecode(t *testing.T) {
+	for _, fx := range []struct {
+		dir      string
+		from, to int64
+		label    string
+	}{
+		{"../source/testdata/blocks", 145000, 145010, "blocks"},
+		{spendFixtureDir, spendFrom, spendTo, "spends"},
+	} {
+		src, err := source.NewFixture(fx.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := New(src).Scan(context.Background(), fx.from, fx.to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var valued, ok, unsupported int
+		for _, ev := range res.Events {
+			if len(ev.Value) == 0 {
+				continue
+			}
+			valued++
+			m, status := claim.Decode(ev.Value)
+			switch status {
+			case claim.MetaMalformed:
+				t.Errorf("%s fixture height %d op %s: value decoded as malformed (%d bytes)",
+					fx.label, ev.Height, ev.Op, len(ev.Value))
+			case claim.MetaOK:
+				ok++
+				if m == nil {
+					t.Errorf("%s fixture height %d: ok status with nil meta", fx.label, ev.Height)
+				}
+			case claim.MetaUnsupportedVersion:
+				unsupported++
+			default:
+				t.Errorf("%s fixture height %d op %s: unexpected status %v", fx.label, ev.Height, ev.Op, status)
+			}
+		}
+		if valued == 0 {
+			t.Errorf("%s fixture produced no valued events", fx.label)
+		}
+		t.Logf("%s fixture: %d valued, %d ok, %d unsupported-version",
+			fx.label, valued, ok, unsupported)
 	}
 }
 
