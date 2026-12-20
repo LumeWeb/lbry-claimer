@@ -52,9 +52,12 @@ func Verify(dir string) (*Manifest, error) {
 	for _, rec := range headers {
 		headerByHeight[rec.Height] = rec
 	}
-	proofs, err := verifyTxProofs(filepath.Join(dir, proofsName), headerByHeight, m.ProofCount)
+	txIDRoot, blocks, err := verifyBlockTxIDs(filepath.Join(dir, txidsName), headerByHeight, m.From, m.To)
 	if err != nil {
 		return nil, err
+	}
+	if txIDRoot != m.TxIDRoot {
+		return nil, fmt.Errorf("txid root %s, manifest says %s", txIDRoot, m.TxIDRoot)
 	}
 	if len(headers) > 0 && headers[len(headers)-1].Hash != m.TipHash {
 		return nil, fmt.Errorf("tip hash %s, manifest says %s", headers[len(headers)-1].Hash, m.TipHash)
@@ -77,7 +80,7 @@ func Verify(dir string) (*Manifest, error) {
 	if err := claim.CheckSpendEvents(events); err != nil {
 		return nil, err
 	}
-	if err := verifyEventProofs(events, proofs); err != nil {
+	if err := verifyEventInclusion(events, blocks); err != nil {
 		return nil, err
 	}
 	return m, nil

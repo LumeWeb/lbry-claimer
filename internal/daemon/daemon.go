@@ -189,7 +189,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		zap.Int64("to", m.To),
 		zap.Int("headers", m.HeaderCount),
 		zap.Int("events", m.EventCount),
-		zap.Int("proofs", m.ProofCount),
+		zap.Int("txid_blocks", len(res.TxIDBlocks)),
 		zap.String("dir", dir),
 	)
 

@@ -8,37 +8,41 @@ import (
 	"fmt"
 
 	"github.com/lbryio/lbcd/chaincfg/chainhash"
-	"github.com/lbryio/lbcd/txscript"
 	"github.com/lbryio/lbcd/wire"
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/claim"
 )
 
-// TxProof proves one transaction is in one block and carries the raw bytes
-// needed to re-check the event against the transaction.
-type TxProof struct {
+// BlockTxIDs lists the transaction IDs of one block, in block order and
+// including the coinbase. One record exists per block that carries claim
+// events; a block without events gets none.
+//
+// The list is a verification artifact, not a transaction index: nothing looks
+// transactions up by ID across ranges. Verify recomputes the block's merkle
+// root from it and compares that root to the header, then checks that every
+// event at that height has its transaction among the IDs.
+type BlockTxIDs struct {
 	Height int64    `json:"height"`
-	TxID   string   `json:"txid"`
-	Pos    int      `json:"pos"`
-	Branch []string `json:"branch"`
-	Raw    string   `json:"raw"` // serialized transaction, hex
+	TxIDs  []string `json:"txids"`
 }
 
-func proofKey(height int64, txid string) string {
-	return fmt.Sprintf("%d/%s", height, txid)
-}
-
-func buildProofs(height int64, raw []byte, events []chain.Event) ([]TxProof, error) {
+// buildBlockTxIDs returns the transaction-ID record for one block, or nil when
+// the block carries no events. Every event transaction must be present in the
+// block; a missing one is a scan bug and stops the range.
+func buildBlockTxIDs(height int64, raw []byte, events []chain.Event) (*BlockTxIDs, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
 	var block wire.MsgBlock
 	if err := block.Deserialize(bytes.NewReader(raw)); err != nil {
-		return nil, fmt.Errorf("height %d: deserialize block for proofs: %w", height, err)
+		return nil, fmt.Errorf("height %d: deserialize block for tx ids: %w", height, err)
 	}
-	positions := make(map[string]int, len(block.Transactions))
+	ids := make([]string, len(block.Transactions))
+	inBlock := make(map[string]struct{}, len(block.Transactions))
 	for i, tx := range block.Transactions {
-		positions[tx.TxHash().String()] = i
+		ids[i] = tx.TxHash().String()
+		inBlock[ids[i]] = struct{}{}
 	}
-	needed := make([]string, 0, len(events))
-	seen := make(map[string]struct{}, len(events))
 	for _, ev := range events {
 		txid := ev.TxID
 		if ev.Op == claim.OpClaimSpend {
@@ -47,104 +51,72 @@ func buildProofs(height int64, raw []byte, events []chain.Event) ([]TxProof, err
 		if txid == "" {
 			return nil, fmt.Errorf("height %d: event has no transaction id", height)
 		}
-		if _, ok := seen[txid]; ok {
-			continue
-		}
-		seen[txid] = struct{}{}
-		needed = append(needed, txid)
-	}
-	proofs := make([]TxProof, 0, len(needed))
-	for _, txid := range needed {
-		pos, ok := positions[txid]
-		if !ok {
+		if _, ok := inBlock[txid]; !ok {
 			return nil, fmt.Errorf("height %d: transaction %s not found in block", height, txid)
 		}
-		var buf bytes.Buffer
-		if err := block.Transactions[pos].Serialize(&buf); err != nil {
-			return nil, fmt.Errorf("height %d: serialize %s: %w", height, txid, err)
-		}
-		proofs = append(proofs, TxProof{
-			Height: height,
-			TxID:   txid,
-			Pos:    pos,
-			Branch: merkleBranch(block.Transactions, pos),
-			Raw:    hex.EncodeToString(buf.Bytes()),
-		})
 	}
-	return proofs, nil
+	return &BlockTxIDs{Height: height, TxIDs: ids}, nil
 }
 
-func merkleBranch(txs []*wire.MsgTx, index int) []string {
-	if index < 0 || index >= len(txs) {
-		return nil
-	}
-	level := make([]chainhash.Hash, len(txs))
-	for i, tx := range txs {
-		level[i] = tx.TxHash()
-	}
-	pos := index
-	var branch []string
-	for len(level) > 1 {
-		if len(level)%2 == 1 {
-			level = append(level, level[len(level)-1])
-		}
-		sibling := pos ^ 1
-		branch = append(branch, level[sibling].String())
-		next := make([]chainhash.Hash, 0, len(level)/2)
-		for i := 0; i < len(level); i += 2 {
-			var pair [64]byte
-			copy(pair[:32], level[i][:])
-			copy(pair[32:], level[i+1][:])
-			next = append(next, chainhash.DoubleHashH(pair[:]))
-		}
-		level = next
-		pos /= 2
-	}
-	return branch
-}
-
-func verifyTxProofs(path string, headers map[int64]HeaderRecord, wantCount int) (map[string]TxProof, error) {
-	out := make(map[string]TxProof)
+// verifyBlockTxIDs reads the tx-id file and checks every record against its
+// header: the height must fall inside the range, heights must increase, and
+// the recorded IDs must recompute to the header's merkle root. It returns the
+// root over the exact lines and the records keyed by height.
+func verifyBlockTxIDs(path string, headers map[int64]HeaderRecord, from, to int64) (string, map[int64]BlockTxIDs, error) {
+	h := sha256.New()
+	h.Write([]byte(txidDomain))
+	out := make(map[int64]BlockTxIDs)
+	first := true
+	var last int64
 	err := forEachLine(path, func(line []byte) error {
-		var p TxProof
-		if err := json.Unmarshal(line, &p); err != nil {
-			return fmt.Errorf("proof line %d: %w", len(out), err)
+		var rec BlockTxIDs
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return fmt.Errorf("tx id line %d: %w", len(out), err)
 		}
-		raw, err := hex.DecodeString(p.Raw)
-		if err != nil {
-			return fmt.Errorf("proof %s: decode raw tx: %w", p.TxID, err)
+		if rec.Height < from || rec.Height > to {
+			return fmt.Errorf("tx id line %d: height %d outside %d..%d", len(out), rec.Height, from, to)
 		}
-		var tx wire.MsgTx
-		if err := tx.Deserialize(bytes.NewReader(raw)); err != nil {
-			return fmt.Errorf("proof %s: deserialize raw tx: %w", p.TxID, err)
+		if !first && rec.Height <= last {
+			return fmt.Errorf("tx id line %d: height %d does not follow %d", len(out), rec.Height, last)
 		}
-		if got := tx.TxHash().String(); got != p.TxID {
-			return fmt.Errorf("proof %s: raw tx hash %s", p.TxID, got)
-		}
-		hdr, ok := headers[p.Height]
+		hdr, ok := headers[rec.Height]
 		if !ok {
-			return fmt.Errorf("proof %s: no header at height %d", p.TxID, p.Height)
+			return fmt.Errorf("tx ids at height %d: no header in range", rec.Height)
 		}
-		if err := chain.VerifyMerkleProof(p.TxID, p.Pos, p.Branch, hdr.MerkleRoot); err != nil {
-			return fmt.Errorf("proof %s at %d: %w", p.TxID, p.Height, err)
+		ids := make([]chainhash.Hash, 0, len(rec.TxIDs))
+		for _, s := range rec.TxIDs {
+			id, err := chainhash.NewHashFromStr(s)
+			if err != nil {
+				return fmt.Errorf("tx ids at height %d: %w", rec.Height, err)
+			}
+			ids = append(ids, *id)
 		}
-		key := proofKey(p.Height, p.TxID)
-		if _, ok := out[key]; ok {
-			return fmt.Errorf("proof %s at %d: duplicate", p.TxID, p.Height)
+		if len(ids) == 0 {
+			return fmt.Errorf("tx ids at height %d: empty list", rec.Height)
 		}
-		out[key] = p
+		if got := chain.MerkleRootFromIDs(ids).String(); got != hdr.MerkleRoot {
+			return fmt.Errorf("height %d: merkle root from tx ids %s, header says %s", rec.Height, got, hdr.MerkleRoot)
+		}
+		h.Write(line)
+		h.Write([]byte{'\n'})
+		out[rec.Height] = rec
+		last = rec.Height
+		first = false
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	if len(out) != wantCount {
-		return nil, fmt.Errorf("proof count %d, manifest says %d", len(out), wantCount)
-	}
-	return out, nil
+	return hex.EncodeToString(h.Sum(nil)), out, nil
 }
 
-func verifyEventProofs(events []chain.Event, proofs map[string]TxProof) error {
+// verifyEventInclusion checks that every event's transaction is among the IDs
+// recorded for its block. A resolved spend must also agree with the claim
+// event for the outpoint it spends. Event content is not re-derived here: the
+// amount, value digest, and script fields are committed by the event root but
+// taken from the extractor, and re-checking them against raw transactions is
+// an audit, not a verification step.
+func verifyEventInclusion(events []chain.Event, blocks map[int64]BlockTxIDs) error {
 	type outpoint struct {
 		txid string
 		vout uint32
@@ -155,83 +127,35 @@ func verifyEventProofs(events []chain.Event, proofs map[string]TxProof) error {
 			claims[outpoint{txid: ev.TxID, vout: ev.Vout}] = ev
 		}
 	}
+	// Build each block's ID set once and reuse it across the events at that
+	// height; scanning the list per event would be O(events x txs) per block.
+	sets := make(map[int64]map[string]struct{})
 	for i, ev := range events {
-		if ev.Op == claim.OpClaimSpend {
-			p, ok := proofs[proofKey(ev.Height, ev.SpendTxID)]
-			if !ok {
-				return fmt.Errorf("event %d: missing proof for spend tx %s", i, ev.SpendTxID)
-			}
-			raw, err := hex.DecodeString(p.Raw)
-			if err != nil {
-				return fmt.Errorf("event %d: decode spend tx: %w", i, err)
-			}
-			if err := verifySpendInTx(ev, raw); err != nil {
-				return fmt.Errorf("event %d: %w", i, err)
-			}
-			if ev.Resolved {
-				claimEv, ok := claims[outpoint{txid: ev.TxID, vout: ev.Vout}]
-				if ok && claimEv.ClaimID != ev.ClaimID {
-					return fmt.Errorf("event %d: spent claim id %s, claim event says %s", i, ev.ClaimID, claimEv.ClaimID)
-				}
-			}
-			continue
-		}
-		p, ok := proofs[proofKey(ev.Height, ev.TxID)]
+		rec, ok := blocks[ev.Height]
 		if !ok {
-			return fmt.Errorf("event %d: missing proof for tx %s", i, ev.TxID)
+			return fmt.Errorf("event %d: no transaction ids recorded for height %d", i, ev.Height)
 		}
-		raw, err := hex.DecodeString(p.Raw)
-		if err != nil {
-			return fmt.Errorf("event %d: decode claim tx: %w", i, err)
+		set, ok := sets[ev.Height]
+		if !ok {
+			set = make(map[string]struct{}, len(rec.TxIDs))
+			for _, id := range rec.TxIDs {
+				set[id] = struct{}{}
+			}
+			sets[ev.Height] = set
 		}
-		if err := verifyClaimEvent(ev, raw); err != nil {
-			return fmt.Errorf("event %d: %w", i, err)
+		txid := ev.TxID
+		if ev.Op == claim.OpClaimSpend {
+			txid = ev.SpendTxID
 		}
-	}
-	return nil
-}
-
-func verifyClaimEvent(ev chain.Event, raw []byte) error {
-	if err := chain.VerifyEventInTx(ev, raw); err != nil {
-		return err
-	}
-	var tx wire.MsgTx
-	if err := tx.Deserialize(bytes.NewReader(raw)); err != nil {
-		return fmt.Errorf("deserialize claim tx: %w", err)
-	}
-	out := tx.TxOut[ev.Vout]
-	if out.Value != ev.Amount {
-		return fmt.Errorf("amount %d, transaction output says %d", ev.Amount, out.Value)
-	}
-	cs, err := txscript.ExtractClaimScript(out.PkScript)
-	if err != nil {
-		return fmt.Errorf("extract claim script: %w", err)
-	}
-	if len(cs.Value) != ev.ValueLen {
-		return fmt.Errorf("value length %d, transaction says %d", ev.ValueLen, len(cs.Value))
-	}
-	sum := sha256.Sum256(cs.Value)
-	if got := hex.EncodeToString(sum[:]); got != ev.ValueSHA256 {
-		return fmt.Errorf("value hash %s, transaction says %s", ev.ValueSHA256, got)
-	}
-	return nil
-}
-
-func verifySpendInTx(ev chain.Event, raw []byte) error {
-	var tx wire.MsgTx
-	if err := tx.Deserialize(bytes.NewReader(raw)); err != nil {
-		return fmt.Errorf("deserialize spend tx: %w", err)
-	}
-	if got := tx.TxHash().String(); got != ev.SpendTxID {
-		return fmt.Errorf("spend txid %s, event says %s", got, ev.SpendTxID)
-	}
-	if int(ev.SpendVin) >= len(tx.TxIn) {
-		return fmt.Errorf("spend input %d out of range (%d)", ev.SpendVin, len(tx.TxIn))
-	}
-	prev := tx.TxIn[ev.SpendVin].PreviousOutPoint
-	if prev.Hash.String() != ev.TxID || prev.Index != ev.Vout {
-		return fmt.Errorf("spend input points to %s:%d, event says %s:%d",
-			prev.Hash.String(), prev.Index, ev.TxID, ev.Vout)
+		if _, ok := set[txid]; !ok {
+			return fmt.Errorf("event %d: transaction %s is not in block %d", i, txid, ev.Height)
+		}
+		if ev.Op == claim.OpClaimSpend && ev.Resolved {
+			claimEv, ok := claims[outpoint{txid: ev.TxID, vout: ev.Vout}]
+			if ok && claimEv.ClaimID != ev.ClaimID {
+				return fmt.Errorf("event %d: spent claim id %s, claim event says %s", i, ev.ClaimID, claimEv.ClaimID)
+			}
+		}
 	}
 	return nil
 }

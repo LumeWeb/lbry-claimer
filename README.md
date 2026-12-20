@@ -37,8 +37,8 @@ scan:
     ./lbry-claimer --config /tmp/fx.yaml
 
 The daemon writes the fixture window as one range — 11 headers, 15 events, and
-15 proofs — verifies it, exports the query views, then idles at the fixture's
-tip. Stop it with Ctrl-C.
+transaction IDs for the two blocks that carry them — verifies it, exports the
+query views, then idles at the fixture's tip. Stop it with Ctrl-C.
 
 ## Configuration
 
@@ -72,15 +72,18 @@ startup chain check reads the heights back out of the directory name.
   with no separators. Position *i* is height `from + i`, so no height is stored.
   Every field the parser needs is recoverable from those bytes.
 - `events.jsonl` — one claim or spend event per line, in block order.
-- `txproofs.jsonl` — one merkle proof and raw transaction per event transaction.
-  A transaction behind several events is stored once.
+- `txids.jsonl` — the transaction IDs of every block that carries claim events,
+  in block order, coinbase included. A block without events gets no record. The
+  list is a verification artifact, not a transaction index: nothing looks
+  transactions up by ID.
 - `manifest.json` — format, range, previous block hash, tip hash, counts, header
-  root, event root, and proof count. Written last, after the data files.
+  root, event root, and tx-id root. Written last, after the data files.
 
-Two roots commit to the content. The header root is SHA-256 over a domain
+Three roots commit to the content. The header root is SHA-256 over a domain
 separator and the raw header bytes. The event root is SHA-256 over a domain
-separator and the exact event lines, newline included. The domain separators
-differ, so a header root can never be mistaken for an event root.
+separator and the exact event lines, newline included. The tx-id root is
+SHA-256 over a domain separator and the exact transaction-ID lines. The domain
+separators differ, so no root can be mistaken for another.
 
 `prev_hash` is the hash of the block before the range, taken from the first
 header. It is what links one range to the next without parsing every header
@@ -120,9 +123,9 @@ every range already on disk. A range is checked against itself:
   claim a predecessor its headers do not have;
 - event heights fall inside the range and never decrease, and the event root
   matches;
-- every proof's raw transaction hashes to its transaction ID, and its merkle
-  branch recomputes to the header's merkle root;
-- every claim event matches the claim output in its raw transaction.
+- the transaction-ID records cover blocks inside the range only, in increasing
+  height order, and each block's IDs recompute to its header's merkle root;
+- every event's transaction is among the IDs recorded for its block;
 
 The startup check covers the whole output directory: every range must verify on
 its own, the ranges must be contiguous, and each `prev_hash` must equal the
@@ -137,9 +140,11 @@ starts at height 145000 walks cleanly and is still not the chain from genesis.
 `scan.floor` narrows that gap to a height someone wrote down and meant. Only a
 run from genesis closes it.
 
-The proof file is not covered by a root hash. The manifest carries a proof count
-and every proof is checked individually, but nothing commits to the set as a
-whole.
+Verification proves inclusion, not content. Every event's transaction is proved
+to be in its block, but amounts, value digests, and script fields are not
+re-derived from the chain's transactions; they are committed by the event root
+and taken from the extractor. Re-fetching sampled ranges and re-checking events
+against raw transactions is the audit that closes this gap.
 
 Claim values are digested, not stored. An event carries `value_len` and
 `value_sha256`; the metadata itself is never decoded. The built-in views do not
@@ -167,7 +172,7 @@ from the event log.
     internal/daemon    the loop
     internal/index     query views over the event log
     internal/logging   zap
-    internal/scan      the output contract, roots, proofs, and verifier
+    internal/scan      the output contract, roots, inclusion checks, and verifier
     internal/source    the mempool client and the fixture reader
 
 See `AGENTS.md` for how to build, test, and work in this repository.
