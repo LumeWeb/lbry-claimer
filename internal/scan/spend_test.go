@@ -174,3 +174,40 @@ func TestSpendFixtureVerifiesAsChain(t *testing.T) {
 		t.Fatalf("events=%d, want 11", report.Events)
 	}
 }
+
+// TestScanCarriesSpendStateAcrossRanges pins that spend state persists across
+// Scan calls on one scanner. The fixture claim is created at 145151 and its
+// create outpoint is spent at 145157; splitting the window at 145154 -- what
+// scan depth does -- puts the creation and the spend in different calls.
+// Without persistent state the spend is dropped silently: the hazard the
+// mid-history guard exists to prevent, reproduced inside a single run.
+func TestScanCarriesSpendStateAcrossRanges(t *testing.T) {
+	s := spendFixtureScanner(t)
+	first, err := s.Scan(context.Background(), spendFrom, 145154)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createTxID := ""
+	for _, ev := range first.Events {
+		if ev.Op == opClaimName && ev.ClaimID == spentClaimID {
+			createTxID = ev.TxID
+		}
+	}
+	if createTxID == "" {
+		t.Fatal("first range holds no creation of the spent claim")
+	}
+
+	second, err := s.Scan(context.Background(), 145155, spendTo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spends := 0
+	for _, ev := range second.Events {
+		if ev.Op == claim.OpClaimSpend && ev.ClaimID == spentClaimID && ev.TxID == createTxID {
+			spends++
+		}
+	}
+	if spends != 1 {
+		t.Fatalf("cross-range spends of the created claim = %d, want 1", spends)
+	}
+}

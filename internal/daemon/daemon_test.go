@@ -10,10 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"go.lumeweb.com/lbry-claimer/internal/chain"
+	"go.lumeweb.com/lbry-claimer/internal/claim"
 	"go.lumeweb.com/lbry-claimer/internal/config"
 	"go.lumeweb.com/lbry-claimer/internal/index"
 	"go.lumeweb.com/lbry-claimer/internal/logging"
 	"go.lumeweb.com/lbry-claimer/internal/scan"
+	"go.lumeweb.com/lbry-claimer/internal/source"
 	"go.lumeweb.com/lbry-claimer/internal/trie"
 	"go.uber.org/zap"
 )
@@ -878,5 +881,283 @@ func TestRunWritesWinnerView(t *testing.T) {
 	}
 	if !strings.Contains(string(data2), spendsName) || !strings.Contains(string(data2), spendsClaimID) {
 		t.Fatalf("rebuilt winners file lost the fixture winner:\n%s", data2)
+	}
+}
+
+// TestRunWritesEntityView pins that a run to the fixture tip writes an entity
+// view in the trie directory: the fixture name gets one row, its claims are
+// grouped by claim id, the winning claim is flagged, and spend rows attach to
+// their claim even though they carry no name. It also proves the rebuild path:
+// a corrupted entities file is rebuilt from verified coverage at the next
+// start instead of failing or exporting nothing.
+func TestRunWritesEntityView(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	// First run: scan the window; the entities file lands in the trie directory.
+	runToTip(New(cfg, lv.Logger, src))
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := ranges[len(ranges)-1]
+	trieDir := trie.Dir(cfg.Scan.DataDir)
+
+	data, err := os.ReadFile(trie.EntitiesPath(trieDir))
+	if err != nil {
+		t.Fatalf("read entities file: %v", err)
+	}
+	var entities []trie.Entity
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var e trie.Entity
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("decode entity row: %v", err)
+		}
+		entities = append(entities, e)
+	}
+
+	// The manifest binds the file to the last checkpoint and counts what the
+	// rows actually hold; counts are self-consistent, never hardcoded.
+	md, err := os.ReadFile(trie.EntitiesManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read entities manifest: %v", err)
+	}
+	var m trie.EntitiesManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		t.Fatalf("decode entities manifest: %v", err)
+	}
+	if m.Format != trie.EntitiesFormat || m.Height != last.To || m.TipHash != last.Manifest.TipHash {
+		t.Fatalf("entities manifest = %+v, want format %s height %d tip %s",
+			m, trie.EntitiesFormat, last.To, last.Manifest.TipHash)
+	}
+	if m.TrieHeight != int64(spendsTip-spendsFrom+1) {
+		t.Fatalf("entities manifest trie height = %d, want %d", m.TrieHeight, spendsTip-spendsFrom+1)
+	}
+	if m.NameCount != len(entities) {
+		t.Fatalf("manifest name count = %d, file rows differ", m.NameCount)
+	}
+	claims := 0
+	for _, e := range entities {
+		claims += len(e.Claims)
+	}
+	if m.ClaimCount != claims {
+		t.Fatalf("manifest claim count = %d, rows hold %d", m.ClaimCount, claims)
+	}
+
+	// The fixture name gets one row with its winning claim flagged, and the
+	// spend of the create outpoint attaches to that claim: spend rows carry no
+	// name, so attachment proves grouping by claim id on real data. The spend
+	// row's txid is the spent outpoint's, which here is the create row's txid.
+	var uc *trie.Entity
+	for i := range entities {
+		if entities[i].Name == spendsName {
+			uc = &entities[i]
+		}
+	}
+	if uc == nil {
+		t.Fatalf("no entity row for %q in:\n%s", spendsName, data)
+	}
+	var winning *trie.EntityClaim
+	for i := range uc.Claims {
+		if uc.Claims[i].ClaimID == spendsClaimID {
+			winning = &uc.Claims[i]
+		}
+	}
+	if winning == nil {
+		t.Fatalf("entity for %q has no claim %s:\n%s", spendsName, spendsClaimID, data)
+	}
+	if !winning.Winner {
+		t.Errorf("claim %s under %q is the winner but not flagged", spendsClaimID, spendsName)
+	}
+	createTxID := ""
+	for _, r := range winning.Records {
+		if r.Height == spendsFrom && r.Op == "claim_name" {
+			createTxID = r.TxID
+		}
+	}
+	if createTxID == "" {
+		t.Fatalf("no create row at height %d in claim %s records", spendsFrom, spendsClaimID)
+	}
+	spendAttached := false
+	for _, r := range winning.Records {
+		if r.Op == "claim_spend" && r.TxID == createTxID {
+			spendAttached = true
+		}
+	}
+	if !spendAttached {
+		t.Fatalf("spend of the create outpoint (%s) did not attach to claim %s", createTxID, spendsClaimID)
+	}
+
+	// The other fixture names each get a row too; their claim records are
+	// covered by the grouping test, here only presence is pinned.
+	for _, name := range []string{"hayati", "trylang"} {
+		if !strings.Contains(string(data), name) {
+			t.Errorf("entities file has no row for %q", name)
+		}
+	}
+
+	// Corrupt the entities file and restart: the daemon must rebuild it from
+	// verified coverage rather than fail or export nothing. The winners file is
+	// left intact, so this also proves the entity rebuild runs on a loaded
+	// winner map.
+	if err := os.WriteFile(trie.EntitiesPath(trieDir), []byte("not json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src2, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src2))
+
+	data2, err := os.ReadFile(trie.EntitiesPath(trieDir))
+	if err != nil {
+		t.Fatalf("read rebuilt entities file: %v", err)
+	}
+	if !strings.Contains(string(data2), spendsName) || !strings.Contains(string(data2), spendsClaimID) {
+		t.Fatalf("rebuilt entities file lost the fixture entity:\n%s", data2)
+	}
+	if !trie.EntitiesBound(trieDir, last.To, int64(spendsTip-spendsFrom+1), last.Manifest.TipHash) {
+		t.Fatal("rebuilt entities file is not bound to the checkpoint")
+	}
+}
+
+// flakySource fails RawBlockAt at chosen heights a bounded number of times and
+// delegates otherwise. It exists to exercise the daemon's retry path.
+type flakySource struct {
+	source.BlockSource
+	remaining map[int64]int
+}
+
+func (f *flakySource) RawBlockAt(ctx context.Context, height int64) ([]byte, string, error) {
+	if n := f.remaining[height]; n > 0 {
+		f.remaining[height] = n - 1
+		return nil, "", fmt.Errorf("flaky source: block %d", height)
+	}
+	return f.BlockSource.RawBlockAt(ctx, height)
+}
+
+// TestRunReSeedsAfterFailedRange pins that a failed range retries with the
+// spend state it started from. Block 145158 fails once inside the second range
+// (145155..145158), after block 145157 has already resolved the spend of the
+// claim created in the first range. The retry must still report that spend: an
+// attempt that consumed spend state for a pre-range claim and then failed
+// leaves that state gone unless the daemon re-seeds before retrying, and the
+// event log loses a row silently. Completeness is pinned by the total: the
+// whole window holds eleven events.
+func TestRunReSeedsAfterFailedRange(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	fixtureSrc, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &flakySource{BlockSource: fixtureSrc, remaining: map[int64]int{145158: 1}}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
+	deadline := time.After(15 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon stopped before the tip: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("daemon did not reach the fixture tip")
+		}
+	}
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The creation's txid, read back from the verified ranges.
+	createTxID := ""
+	total := 0
+	var secondEvents []chain.Event
+	for _, rg := range ranges {
+		events, err := scan.ReadEvents(rg.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += len(events)
+		for _, ev := range events {
+			if ev.Height == spendsFrom && ev.ClaimID == spendsClaimID {
+				createTxID = ev.TxID
+			}
+		}
+		if rg.From == spendsFrom+4 {
+			secondEvents = events
+		}
+	}
+	if createTxID == "" {
+		t.Fatal("no creation row for the spent claim in verified ranges")
+	}
+	if total != 11 {
+		t.Fatalf("total verified events = %d, want 11: the retried range lost rows", total)
+	}
+
+	found := false
+	for _, ev := range secondEvents {
+		if ev.Op == claim.OpClaimSpend && ev.ClaimID == spendsClaimID && ev.TxID == createTxID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("retried range has no spend of the pre-range creation (%s)", createTxID)
 	}
 }

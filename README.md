@@ -130,6 +130,13 @@ It is rewritten after each range's checkpoint and bound to the same height and
 tip hash; a stale or missing file is rebuilt from verified coverage rather than
 failing.
 
+Beside it the daemon writes the entity view: one row per name, with the claims
+under that name grouped by claim id so independent claims from different users
+stay separate records. Each group carries the claim's own events and a winner
+flag marking the claim that currently wins the name. It follows the same
+rewrite cadence and bindings; stale or missing files are rebuilt from verified
+coverage.
+
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 
@@ -196,5 +203,6 @@ from the event log.
     internal/logging   zap
     internal/scan      the output contract, roots, inclusion checks, and verifier
     internal/source    the mempool client and the fixture reader
+    internal/trie      claim trie state, checkpoint, winner and entity views
 
 See `AGENTS.md` for how to build, test, and work in this repository.

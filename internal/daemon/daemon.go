@@ -123,6 +123,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.reconcileWinners(ranges); err != nil {
 		return err
 	}
+	if err := r.reconcileEntities(ranges); err != nil {
+		return err
+	}
 	r.log.Info("daemon started",
 		zap.String("source", r.cfg.Source.Type),
 		zap.String("address", r.address()),
@@ -152,6 +155,11 @@ func (r *Runner) Run(ctx context.Context) error {
 			// A failed range must not skip blocks. Log and retry the same
 			// height on the next tick.
 			r.log.Error("scan range failed", zap.Int64("height", next), zap.Error(err))
+			// The failed attempt may have consumed spend state for claims from
+			// before the range; re-seed so the retry starts from the same state
+			// the first attempt did. Replay is idempotent, and r.events holds
+			// exactly the verified coverage below next.
+			r.scan.Seed(r.events)
 		}
 		select {
 		case <-ctx.Done():
@@ -304,6 +312,11 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	}
 	if _, err := r.writeWinners(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write winners: %w", errTrieCommit, err)
+	}
+	// The entity view follows the same window and uses the winner map this
+	// range just refreshed; a failure here is fatal like the rest of it.
+	if _, err := r.writeEntities(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write entities: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -573,5 +586,38 @@ func (r *Runner) writeWinners(height int64, tipHash string) (*trie.WinnersManife
 		return nil, fmt.Errorf("write winners: %w", err)
 	}
 	r.log.Info("winners written", zap.Int("names", m.Count), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// reconcileEntities makes the entities file match the trie state on disk
+// before the loop starts. When it is bound to the current checkpoint it is
+// left as-is; when it is missing, corrupt, or stale it is rebuilt from every
+// verified event and the winner map, and rewritten immediately so an idle
+// daemon still exports it. A cold start has neither state nor coverage to
+// reconcile against; its first range write produces the file.
+func (r *Runner) reconcileEntities(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	if trie.EntitiesBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("entities state unusable; rebuilding from verified coverage")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeEntities(last.To, last.Manifest.TipHash)
+	return err
+}
+
+// writeEntities rewrites entities.jsonl and its manifest bound to the current
+// checkpoint state. Callers sit at a durability boundary: after a range's
+// checkpoint is saved, or after a reconcile rebuilt the view from coverage.
+func (r *Runner) writeEntities(height int64, tipHash string) (*trie.EntitiesManifest, error) {
+	m, err := trie.WriteEntities(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write entities: %w", err)
+	}
+	r.log.Info("entities written", zap.Int("names", m.NameCount), zap.Int("claims", m.ClaimCount), zap.Int64("height", m.Height))
 	return m, nil
 }

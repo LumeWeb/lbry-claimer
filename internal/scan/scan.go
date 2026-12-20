@@ -81,31 +81,36 @@ type Manifest struct {
 
 type Scanner struct {
 	src source.BlockSource
-	// seed holds claim events from ranges already on disk. It is replayed into
-	// the spend index before scanning so a spend of an earlier claim resolves.
-	seed []chain.Event
+	// spends is the claim-outpoint state shared by every Scan call on this
+	// scanner: claim outputs accumulate and spends consume them, so state
+	// carries across ranges. Seed replays verified coverage into it; a scan
+	// that fails mid-range is re-seeded by the caller before the retry.
+	spends *claim.SpendIndex
 	// OnBlock, when set, receives every block's parsed transactions as the
 	// range is scanned, after its header links check out. The daemon uses it to
 	// feed the claim trie without re-parsing; a non-nil error fails the range.
 	OnBlock func(height int64, txs []*wire.MsgTx) error
 }
 
-func New(src source.BlockSource) *Scanner { return &Scanner{src: src} }
+func New(src source.BlockSource) *Scanner { return &Scanner{src: src, spends: claim.NewSpendIndex()} }
 
-// Seed replays claim events from earlier ranges into the spend index before
-// scanning. Without it a spend of a claim created before the range produces no
-// event at all, which is why mid-history starts are refused.
-func (s *Scanner) Seed(events []chain.Event) { s.seed = events }
+// Seed replays claim events from earlier coverage into the spend index. The
+// index persists across Scan calls, so a spend of a claim created in an
+// earlier range resolves; without seeding, such a spend produces no event at
+// all, which is why mid-history starts are refused. Replay is idempotent:
+// running it again leaves the same state, so the daemon re-seeds after a
+// failed range to restore what the attempt consumed before retrying it.
+func (s *Scanner) Seed(events []chain.Event) { s.spends.Restore(events) }
 
 // Scan fetches [from, to] in order. Concurrency is deliberately deferred: the
 // first pass is about proving the event stream and its roots, not throughput.
+// The spend index is shared across calls, so a scanner must not be scanned
+// concurrently.
 func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 	if from < 0 || to < from {
 		return nil, fmt.Errorf("scan range: from=%d to=%d", from, to)
 	}
 	res := &Result{From: from, To: to}
-	spends := claim.NewSpendIndex()
-	spends.Restore(s.seed)
 
 	for height := from; height <= to; height++ {
 		raw, hash, err := s.src.RawBlockAt(ctx, height)
@@ -130,7 +135,7 @@ func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 			// Copy: info.Header points into the raw block buffer.
 			Raw: append([]byte(nil), info.Header[:]...),
 		})
-		events := spends.ProcessBlock(info)
+		events := s.spends.ProcessBlock(info)
 		res.Events = append(res.Events, events...)
 		txids, err := buildBlockTxIDs(height, raw, events)
 		if err != nil {
