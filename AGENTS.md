@@ -69,8 +69,8 @@ beside the ranges: `index.Dir` and `index.ManifestPath` own that shape.
 
 **Structs.** Keep only fields something reads.
 
-**Commitment identities.** `scan.Format`, `headerDomain`, and `eventDomain` are
-written into every manifest and hashed into every root. `index.Format` and the
+**Commitment identities.** `scan.Format`, `headerDomain`, `eventDomain`, and
+`txidDomain` are written into every manifest and hashed into every root. `index.Format` and the
 three view domains in `internal/index` follow the same rule.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
 index already written, so change it only with the user's approval. The same
@@ -117,5 +117,3 @@ demands it, and say which.
   is O(ranges) per start. An append-only verified-range index would remove that
   cost but become a second source of truth beside the ranges, so it stays
   deferred until a measurement shows startup re-verification actually hurts.
-- **Proof storage.** Roughly 1.6 KB per event transaction does not scale to the
-  whole chain.
