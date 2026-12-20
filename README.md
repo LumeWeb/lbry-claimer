@@ -76,14 +76,20 @@ startup chain check reads the heights back out of the directory name.
   in block order, coinbase included. A block without events gets no record. The
   list is a verification artifact, not a transaction index: nothing looks
   transactions up by ID.
+- `values.bin` — the raw claim value of every valued event, in event order: a
+  four-byte little-endian length followed by the value bytes. There is no offset
+  index; positions recompute from the lengths. A range written before values
+  existed carries no such file and no value fields in its manifest.
 - `manifest.json` — format, range, previous block hash, tip hash, counts, header
-  root, event root, and tx-id root. Written last, after the data files.
+  root, event root, tx-id root, and the value count and value root when the
+  range carries values. Written last, after the data files.
 
-Three roots commit to the content. The header root is SHA-256 over a domain
+Four roots commit to the content. The header root is SHA-256 over a domain
 separator and the raw header bytes. The event root is SHA-256 over a domain
 separator and the exact event lines, newline included. The tx-id root is
-SHA-256 over a domain separator and the exact transaction-ID lines. The domain
-separators differ, so no root can be mistaken for another.
+SHA-256 over a domain separator and the exact transaction-ID lines. The value
+root is SHA-256 over a domain separator and the exact value-record bytes. The
+domain separators differ, so no root can be mistaken for another.
 
 `prev_hash` is the hash of the block before the range, taken from the first
 header. It is what links one range to the next without parsing every header
@@ -149,6 +155,21 @@ each slot about as small as a winner slot. A reader resolves a name to its slot
 and fetches that one file to get every record under the name, checking the
 slot's checksum before trusting its rows.
 
+Beside it the daemon writes the content view: pointer rows mapping a content
+hash to the claim that declares it, carrying the source kind, the hash, the
+name, and the claim ID; it never copies the record. The pointers derive from
+each range's raw claim values: an update repeating its original content adds no
+second pointer, supports declare nothing, and a value that decodes malformed is
+skipped rather than wedging the write. It follows the same rewrite cadence and
+bindings; stale or missing files are rebuilt from verified coverage, and a range
+written before values existed contributes no pointers until rescanned.
+
+A sharded copy of the content view sits beside it as well: one file per occupied
+hash slot, with a manifest bound to the same checkpoint state. Slots key on the
+hash alone, so a reader resolves a content hash to its slot and fetches that one
+file to learn which claims declare it, checking the slot's checksum before
+trusting its rows.
+
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 
@@ -167,6 +188,8 @@ every range already on disk. A range is checked against itself:
 - the transaction-ID records cover blocks inside the range only, in increasing
   height order, and each block's IDs recompute to its header's merkle root;
 - every event's transaction is among the IDs recorded for its block;
+- where the manifest carries a value root, the value records walk cleanly within
+  the file, their count matches the manifest, and the value root matches;
 
 The startup check covers the whole output directory: every range must verify on
 its own, the ranges must be contiguous, and each `prev_hash` must equal the
@@ -215,6 +238,6 @@ from the event log.
     internal/logging   zap
     internal/scan      the output contract, roots, inclusion checks, and verifier
     internal/source    the mempool client and the fixture reader
-    internal/trie      claim trie state, checkpoint, winner and entity views
+    internal/trie      claim trie state, checkpoint, winner, entity, and content views
 
 See `AGENTS.md` for how to build, test, and work in this repository.

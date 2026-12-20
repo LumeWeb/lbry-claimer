@@ -1,6 +1,9 @@
 package scan
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,4 +95,49 @@ func ReadEvents(dir string) ([]chain.Event, error) {
 	}
 	_, events, err := verifyEvents(filepath.Join(dir, eventsName), m.From, m.To)
 	return events, err
+}
+
+// FillEventValues sets each event's raw claim value from the range directory's
+// values.bin, pairing records with valued events in order. A directory written
+// before values existed has no values.bin and is left untouched: its events
+// keep empty values, and views built from them carry no content pointers for
+// that span until it is rescanned. Each paired record must match the event's
+// ValueLen and ValueSHA256 -- the two files disagreeing means corrupt coverage,
+// which the caller gets as an error rather than silently wrong bytes. The slice
+// is filled in place.
+func FillEventValues(dir string, events []chain.Event) error {
+	raw, err := os.ReadFile(filepath.Join(dir, valuesName))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	off := 0
+	for i := range events {
+		if events[i].ValueLen == 0 {
+			continue
+		}
+		if len(raw)-off < 4 {
+			return fmt.Errorf("%s: event %d expects a value record, %d bytes remain", dir, i, len(raw)-off)
+		}
+		n := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if n != events[i].ValueLen {
+			return fmt.Errorf("%s: event %d value length %d, record says %d", dir, i, events[i].ValueLen, n)
+		}
+		if n > len(raw)-off {
+			return fmt.Errorf("%s: record for event %d claims %d bytes, %d remain", dir, i, n, len(raw)-off)
+		}
+		val := raw[off : off+n]
+		off += n
+		if h := sha256.Sum256(val); hex.EncodeToString(h[:]) != events[i].ValueSHA256 {
+			return fmt.Errorf("%s: event %d value hash does not match its record", dir, i)
+		}
+		events[i].Value = val
+	}
+	if off != len(raw) {
+		return fmt.Errorf("%s: %d trailing bytes after the last valued event", dir, len(raw)-off)
+	}
+	return nil
 }

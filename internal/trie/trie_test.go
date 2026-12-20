@@ -301,10 +301,10 @@ func TestExtractorUndoModes(t *testing.T) {
 	}
 }
 
-// TestCommitmentIdentities pins the strings the winners and winners-shards
-// manifests carry. The format name is written into every manifest and the
-// domain separators are hashed into roots or slot placement, so changing one
-// silently invalidates every file already written.
+// TestCommitmentIdentities pins the strings every derived view's manifests
+// carry. The format name is written into every manifest and the domain
+// separators are hashed into roots or slot placement, so changing one silently
+// invalidates every file already written.
 func TestCommitmentIdentities(t *testing.T) {
 	if WinnersFormat != "lbry-winners/1" {
 		t.Errorf("WinnersFormat = %q, want lbry-winners/1", WinnersFormat)
@@ -341,6 +341,15 @@ func TestCommitmentIdentities(t *testing.T) {
 	}
 	if !strings.HasPrefix(entitiesShardDomain, "lbry-entities/") {
 		t.Errorf("entity shards domain %q left the project namespace", entitiesShardDomain)
+	}
+	if ContentShardsFormat != "lbry-content-shards/1" {
+		t.Errorf("ContentShardsFormat = %q, want lbry-content-shards/1", ContentShardsFormat)
+	}
+	if contentShardDomain != "lbry-content/shards/1\n" {
+		t.Errorf("contentShardDomain = %q, want lbry-content/shards/1\\n", contentShardDomain)
+	}
+	if !strings.HasPrefix(contentShardDomain, "lbry-content/") {
+		t.Errorf("content shards domain %q left the project namespace", contentShardDomain)
 	}
 }
 

@@ -239,10 +239,15 @@ func TestCommitmentIdentities(t *testing.T) {
 	if Format != "lbry-index/1" {
 		t.Errorf("Format = %q, want lbry-index/1", Format)
 	}
-	if headerDomain == eventDomain || headerDomain == txidDomain || eventDomain == txidDomain {
-		t.Error("domain separators collide")
+	domains := []string{headerDomain, eventDomain, txidDomain, valueDomain}
+	for i := 0; i < len(domains); i++ {
+		for j := i + 1; j < len(domains); j++ {
+			if domains[i] == domains[j] {
+				t.Error("domain separators collide")
+			}
+		}
 	}
-	for name, d := range map[string]string{"header": headerDomain, "event": eventDomain, "txid": txidDomain} {
+	for name, d := range map[string]string{"header": headerDomain, "event": eventDomain, "txid": txidDomain, "value": valueDomain} {
 		if !strings.HasPrefix(d, "lbry-index/") {
 			t.Errorf("%s domain %q left the project namespace", name, d)
 		}
