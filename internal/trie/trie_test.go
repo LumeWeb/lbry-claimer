@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/lbryio/lbcd/chaincfg/chainhash"
@@ -289,5 +291,75 @@ func TestExtractorUndoModes(t *testing.T) {
 				t.Fatalf("utxos after rollback = %d, want %d", got, tc.wantRestored)
 			}
 		})
+	}
+}
+
+// TestCommitmentIdentities pins the strings the winners manifest carries. The
+// format name is written into every manifest and the domain separator is
+// hashed into its root, so changing one silently invalidates every winners
+// file already written.
+func TestCommitmentIdentities(t *testing.T) {
+	if WinnersFormat != "lbry-winners/1" {
+		t.Errorf("WinnersFormat = %q, want lbry-winners/1", WinnersFormat)
+	}
+	if winnersDomain != "lbry-winners/rows/1\n" {
+		t.Errorf("winnersDomain = %q, want lbry-winners/rows/1\\n", winnersDomain)
+	}
+	if !strings.HasPrefix(winnersDomain, "lbry-winners/") {
+		t.Errorf("winners domain %q left the project namespace", winnersDomain)
+	}
+}
+
+// TestWriteWinnersRoundTrip pins that a written winners file loads back with
+// the same rows sorted by name, and that its manifest binds the file to the
+// checkpoint state it was derived from. The tampering step proves the root
+// check actually fires: flipping one byte of the file makes LoadWinners fail
+// instead of returning silently altered rows.
+func TestWriteWinnersRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	winners := map[string]Winner{
+		"beta":  {Name: "beta", ClaimID: "b", TxID: "2", Vout: 1, Amount: 20},
+		"alpha": {Name: "alpha", ClaimID: "a", TxID: "1", Vout: 0, Amount: 10},
+	}
+	m, err := WriteWinners(dir, winners, 100, 5, "tiphash")
+	if err != nil {
+		t.Fatalf("WriteWinners: %v", err)
+	}
+	if m.Format != WinnersFormat || m.Height != 100 || m.TrieHeight != 5 || m.TipHash != "tiphash" || m.Count != 2 || m.Root == "" {
+		t.Fatalf("manifest = %+v", *m)
+	}
+
+	got, gm, err := LoadWinners(dir)
+	if err != nil {
+		t.Fatalf("LoadWinners: %v", err)
+	}
+	if len(got) != 2 || got["alpha"].Amount != 10 || got["beta"].ClaimID != "b" {
+		t.Fatalf("loaded winners = %+v", got)
+	}
+	if *gm != *m {
+		t.Fatalf("reloaded manifest = %+v, want %+v", *gm, *m)
+	}
+
+	// Sorted order on disk: alpha's row precedes beta's.
+	data, err := os.ReadFile(WinnersPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], `{"name":"alpha"`) {
+		t.Fatalf("winners file lines = %q", lines)
+	}
+
+	// Tamper: flip one byte inside alpha's amount and require the root check to
+	// reject the file.
+	tampered := []byte(strings.Replace(string(data), `"amount":10`, `"amount":11`, 1))
+	if string(tampered) == string(data) {
+		t.Fatal("tamper did not change the file")
+	}
+	if err := os.WriteFile(WinnersPath(dir), tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadWinners(dir); err == nil {
+		t.Fatal("LoadWinners accepted a tampered winners file")
 	}
 }

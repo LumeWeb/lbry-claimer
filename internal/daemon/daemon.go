@@ -41,10 +41,16 @@ type Runner struct {
 	// by openTrie before the scan loop starts.
 	ct  *claimtrie.ClaimTrie
 	ext *trie.Extractor
+	// winners is the current winning claim per name, refreshed from the trie
+	// after each range commits and rewritten into the trie directory beside
+	// the checkpoint. cp is the checkpoint the on-disk state was validated
+	// against; a nil cp means a cold start with no coverage to reconcile.
+	winners map[string]trie.Winner
+	cp      *trie.Checkpoint
 }
 
 func New(cfg *config.Config, log *zap.Logger, src source.BlockSource) *Runner {
-	return &Runner{cfg: cfg, log: log, src: src, scan: scan.New(src)}
+	return &Runner{cfg: cfg, log: log, src: src, scan: scan.New(src), winners: map[string]trie.Winner{}}
 }
 
 // Source builds the block source described by the config.
@@ -112,6 +118,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}()
 	if err := r.openTrie(ctx, ranges); err != nil {
+		return err
+	}
+	if err := r.reconcileWinners(ranges); err != nil {
 		return err
 	}
 	r.log.Info("daemon started",
@@ -283,6 +292,20 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	}); err != nil {
 		return fmt.Errorf("%w: save trie checkpoint: %w", errTrieCommit, err)
 	}
+
+	// The checkpoint is durable. Refresh the winner view for every name this
+	// range touched — the trie now holds the range's changes — and rewrite the
+	// file bound to it. A failure here is fatal like the rest of the commit
+	// window: the checkpoint already advanced, so an in-process retry would
+	// append the range's blocks again. A stale or missing winners file is
+	// rebuilt from verified coverage at the next start.
+	if err := r.refreshWinners(pending); err != nil {
+		return fmt.Errorf("%w: refresh winners: %w", errTrieCommit, err)
+	}
+	if _, err := r.writeWinners(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write winners: %w", errTrieCommit, err)
+	}
+
 	*next = m.To + 1
 	return nil
 }
@@ -373,7 +396,7 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 			} else {
 				ext := trie.NewExtractor()
 				ext.LoadUTXOs(cp.UTXOs)
-				r.ct, r.ext = ct, ext
+				r.ct, r.ext, r.cp = ct, ext, cp
 				return nil
 			}
 		case int64(ct.Height()) < cp.TrieHeight:
@@ -387,7 +410,7 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 		default:
 			ext := trie.NewExtractor()
 			ext.LoadUTXOs(cp.UTXOs)
-			r.ct, r.ext = ct, ext
+			r.ct, r.ext, r.cp = ct, ext, cp
 			return nil
 		}
 	} else {
@@ -437,14 +460,16 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 		}
 		lastHash = hash
 	}
-	if err := trie.SaveCheckpoint(cpPath, trie.Checkpoint{
+	newCp := trie.Checkpoint{
 		Height:     last,
 		TrieHeight: int64(ct.Height()),
 		Hash:       lastHash,
 		UTXOs:      ext.ExportUTXOs(),
-	}); err != nil {
+	}
+	if err := trie.SaveCheckpoint(cpPath, newCp); err != nil {
 		return fmt.Errorf("save rebuilt checkpoint: %w", err)
 	}
+	r.cp = &newCp
 	// The rebuild extractor suppressed undo records to bound memory during
 	// replay. Scanning needs them: a failed range rolls back so the retry starts
 	// from the state the attempt began with. Swap in a recording extractor
@@ -456,4 +481,97 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 		zap.Int64("to", last),
 		zap.Int64("trie_height", int64(ct.Height())))
 	return nil
+}
+
+// reconcileWinners makes the in-memory winner map match the trie state on disk
+// before the loop starts. When the winners file is bound to the current
+// checkpoint it is loaded as-is; when it is missing, corrupt, or stale the map
+// is rebuilt by reading every verified event's name back through the trie, and
+// the file is rewritten immediately so an idle daemon still exports it. A cold
+// start has neither state nor coverage to reconcile against; its first range
+// write produces the file.
+func (r *Runner) reconcileWinners(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	winners, m, err := trie.LoadWinners(dir)
+	if err == nil && m.Height == r.cp.Height && m.TrieHeight == r.cp.TrieHeight && m.TipHash == r.cp.Hash {
+		r.winners = winners
+		r.log.Info("winners loaded", zap.Int("names", len(winners)))
+		return nil
+	}
+
+	var reason string
+	if err == nil {
+		reason = fmt.Sprintf("winners bound to height %d trie height %d, checkpoint is %d/%d",
+			m.Height, m.TrieHeight, r.cp.Height, r.cp.TrieHeight)
+	} else {
+		reason = fmt.Sprintf("winners unreadable: %v", err)
+	}
+	r.log.Warn("winners state unusable; rebuilding from verified coverage", zap.String("reason", reason))
+
+	names := make(map[string]struct{})
+	for _, ev := range r.events {
+		if ev.Name != "" {
+			names[ev.Name] = struct{}{}
+		}
+	}
+	height := r.ct.Height()
+	rebuilt := make(map[string]trie.Winner, len(names))
+	for name := range names {
+		tn, err := r.ct.NodeAt(height, []byte(name))
+		if err != nil {
+			return fmt.Errorf("winners rebuild node for %q: %w", name, err)
+		}
+		if w, ok := trie.WinnerOf(name, tn); ok {
+			rebuilt[name] = w
+		}
+	}
+	r.winners = rebuilt
+
+	last := ranges[len(ranges)-1]
+	_, err = r.writeWinners(last.To, last.Manifest.TipHash)
+	return err
+}
+
+// refreshWinners reads back the trie node for every name this range's changes
+// touched and updates or drops its winner. Names come from claim scripts, the
+// same bytes the trie indexes by; a name with no active best claim leaves no
+// winner and drops out of the map. A name the trie has never seen yields no
+// node, which is not an error.
+func (r *Runner) refreshWinners(pending [][]change.Change) error {
+	seen := make(map[string]struct{})
+	for _, chgs := range pending {
+		for _, chg := range chgs {
+			if len(chg.Name) > 0 {
+				seen[string(chg.Name)] = struct{}{}
+			}
+		}
+	}
+	height := r.ct.Height()
+	for name := range seen {
+		tn, err := r.ct.NodeAt(height, []byte(name))
+		if err != nil {
+			return fmt.Errorf("node at %d for %q: %w", height, name, err)
+		}
+		if w, ok := trie.WinnerOf(name, tn); ok {
+			r.winners[name] = w
+		} else {
+			delete(r.winners, name)
+		}
+	}
+	return nil
+}
+
+// writeWinners rewrites winners.jsonl and its manifest bound to the current
+// checkpoint state. Callers sit at a durability boundary: after a range's
+// checkpoint is saved, or after a reconcile rebuilt the view from coverage.
+func (r *Runner) writeWinners(height int64, tipHash string) (*trie.WinnersManifest, error) {
+	m, err := trie.WriteWinners(trie.Dir(r.cfg.Scan.DataDir), r.winners, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write winners: %w", err)
+	}
+	r.log.Info("winners written", zap.Int("names", m.Count), zap.Int64("height", m.Height))
+	return m, nil
 }
