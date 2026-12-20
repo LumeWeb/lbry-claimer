@@ -85,6 +85,57 @@ func EntitiesManifestPath(dir string) string { return filepath.Join(dir, entitie
 // id. The manifest is written last so it commits to the file's root; both
 // writes are atomic, and both files are world-readable like the other exports.
 func WriteEntities(dir string, events []chain.Event, winners map[string]Winner, height, trieHeight int64, tipHash string) (*EntitiesManifest, error) {
+	rows, claimCount := groupEntities(events, winners)
+
+	var buf bytes.Buffer
+	for _, entity := range rows {
+		line, err := json.Marshal(entity)
+		if err != nil {
+			return nil, fmt.Errorf("marshal entity %q: %w", entity.Name, err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	data := buf.Bytes()
+
+	h := sha256.New()
+	h.Write([]byte(entitiesDomain))
+	h.Write(data)
+	m := EntitiesManifest{
+		Format:     EntitiesFormat,
+		Height:     height,
+		TrieHeight: trieHeight,
+		TipHash:    tipHash,
+		NameCount:  len(rows),
+		ClaimCount: claimCount,
+		Root:       hex.EncodeToString(h.Sum(nil)),
+	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(EntitiesPath(dir), data, entitiesTempPattern); err != nil {
+		return nil, err
+	}
+	md, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("marshal entities manifest: %w", err)
+	}
+	if err := writeFileAtomic(EntitiesManifestPath(dir), md, entitiesTempPattern); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// groupEntities groups events into one row per name and records each claim's
+// events under it. winners maps a name to its winning claim; the matching claim
+// id is flagged in the row. Rows come back sorted by name, claims by claim id,
+// records by height then tx id. Creates and updates carry their name on the
+// row; spends attach by claim id even though their name field is empty;
+// unresolved or orphan spend rows are dropped; support rows stay out.
+// WriteEntities and WriteEntityShards share this source so both views group
+// identically.
+func groupEntities(events []chain.Event, winners map[string]Winner) ([]Entity, int) {
 	// records maps name -> claim id -> rows. nameOrder keeps first-seen order
 	// only so the sort below has a stable input; owner maps a claim id to the
 	// name that created it, which is how spend rows find their entity.
@@ -119,7 +170,7 @@ func WriteEntities(dir string, events []chain.Event, winners map[string]Winner, 
 	}
 	sort.Strings(nameOrder)
 
-	var buf bytes.Buffer
+	rows := make([]Entity, 0, len(nameOrder))
 	claimCount := 0
 	for _, name := range nameOrder {
 		byClaim := records[name]
@@ -145,42 +196,9 @@ func WriteEntities(dir string, events []chain.Event, winners map[string]Winner, 
 			entity.Claims = append(entity.Claims, c)
 			claimCount++
 		}
-		line, err := json.Marshal(entity)
-		if err != nil {
-			return nil, fmt.Errorf("marshal entity %q: %w", name, err)
-		}
-		buf.Write(line)
-		buf.WriteByte('\n')
+		rows = append(rows, entity)
 	}
-	data := buf.Bytes()
-
-	h := sha256.New()
-	h.Write([]byte(entitiesDomain))
-	h.Write(data)
-	m := EntitiesManifest{
-		Format:     EntitiesFormat,
-		Height:     height,
-		TrieHeight: trieHeight,
-		TipHash:    tipHash,
-		NameCount:  len(nameOrder),
-		ClaimCount: claimCount,
-		Root:       hex.EncodeToString(h.Sum(nil)),
-	}
-
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	if err := writeFileAtomic(EntitiesPath(dir), data, entitiesTempPattern); err != nil {
-		return nil, err
-	}
-	md, err := json.Marshal(m)
-	if err != nil {
-		return nil, fmt.Errorf("marshal entities manifest: %w", err)
-	}
-	if err := writeFileAtomic(EntitiesManifestPath(dir), md, entitiesTempPattern); err != nil {
-		return nil, err
-	}
-	return &m, nil
+	return rows, claimCount
 }
 
 // EntitiesBound reports whether the entities file in dir is bound to the given

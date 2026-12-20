@@ -129,6 +129,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.reconcileEntities(ranges); err != nil {
 		return err
 	}
+	if err := r.reconcileEntityShards(ranges); err != nil {
+		return err
+	}
 	r.log.Info("daemon started",
 		zap.String("source", r.cfg.Source.Type),
 		zap.String("address", r.address()),
@@ -326,6 +329,12 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	// range just refreshed; a failure here is fatal like the rest of it.
 	if _, err := r.writeEntities(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write entities: %w", errTrieCommit, err)
+	}
+	// The reader-facing entity shard projection derives from the same verified
+	// events and winner map this range just committed; a failure here is fatal
+	// like the rest of the commit window.
+	if _, err := r.writeEntityShards(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write entity shards: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -662,5 +671,38 @@ func (r *Runner) writeEntities(height int64, tipHash string) (*trie.EntitiesMani
 		return nil, fmt.Errorf("write entities: %w", err)
 	}
 	r.log.Info("entities written", zap.Int("names", m.NameCount), zap.Int("claims", m.ClaimCount), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// reconcileEntityShards makes the sharded entity view match the trie state on
+// disk before the loop starts. When the shard manifest is bound to the current
+// checkpoint it is left as-is; when it is missing or stale the shards are
+// rewritten from the verified event coverage and winner map, so an idle daemon
+// still exports them. A cold start has neither state nor coverage to reconcile
+// against; its first range write produces the shards.
+func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	if trie.EntityShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("entity shards state unusable; rebuilding from verified coverage")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeEntityShards(last.To, last.Manifest.TipHash)
+	return err
+}
+
+// writeEntityShards rewrites the sharded entity view bound to the current
+// checkpoint state. Callers sit at a durability boundary: after a range's
+// checkpoint is saved, or after a reconcile rebuilt the shards from coverage.
+func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.EntityShardsManifest, error) {
+	m, err := trie.WriteEntityShards(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write entity shards: %w", err)
+	}
+	r.log.Info("entity shards written", zap.Int("names", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
 	return m, nil
 }
