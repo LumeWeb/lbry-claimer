@@ -111,7 +111,9 @@ demands it, and say which.
 
 - **Genesis versus a floor anchor.** The cold run starts at genesis, which makes
   the cost of a genesis fixture real: about 2.25M blocks.
-- **Startup cost.** The daemon re-verifies every range on disk at startup, which
-  is O(ranges) per start. An append-only verified-range index would fix it.
+- **Startup cost.** The daemon re-verifies every range on disk at start, which
+  is O(ranges) per start. An append-only verified-range index would remove that
+  cost but become a second source of truth beside the ranges, so it stays
+  deferred until a measurement shows startup re-verification actually hurts.
 - **Proof storage.** Roughly 1.6 KB per event transaction does not scale to the
   whole chain.
