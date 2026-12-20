@@ -80,6 +80,12 @@ claims grouped by claim id. `trie.EntityShardsDir` and
 `trie.EntityShardsManifestPath` own the shard projection of the entity view the
 same way the winners shards do, with its own slot count and file naming;
 `trie.LookupEntity` verifies each slot's sha256 on fetch.
+`trie.ContentShardsDir` and
+`trie.ContentShardsManifestPath` own the content view the same way: pointer rows
+mapping a content hash to the claim that declares it, derived from each range's
+raw claim values in `values.bin`, rewritten after each range's checkpoint and
+bound to the same triple; `trie.LookupContent` verifies each slot's sha256 on
+fetch.
 
 **Structs.** Keep only fields something reads.
 
@@ -89,7 +95,8 @@ three view domains in `internal/index` follow the same rule, as do
 `trie.WinnersFormat` and the winners domain, and `trie.EntitiesFormat` and
 the entities domain, and `trie.WinnersShardsFormat` and the winners-shards
 domain that also pins slot placement, and `trie.EntityShardsFormat` and the
-entities-shards domain.
+entities-shards domain, and `trie.ContentShardsFormat` and the content-shards
+domain that also pins slot placement.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
 index already written, so change it only with the user's approval. The same
 applies to the wire User-Agent.
