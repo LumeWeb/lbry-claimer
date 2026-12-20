@@ -3,6 +3,9 @@ package trie
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -14,6 +17,7 @@ import (
 	"github.com/lbryio/lbcd/claimtrie/node"
 	"github.com/lbryio/lbcd/txscript"
 	"github.com/lbryio/lbcd/wire"
+	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/source"
 )
 
@@ -308,6 +312,15 @@ func TestCommitmentIdentities(t *testing.T) {
 	if !strings.HasPrefix(winnersDomain, "lbry-winners/") {
 		t.Errorf("winners domain %q left the project namespace", winnersDomain)
 	}
+	if EntitiesFormat != "lbry-entities/1" {
+		t.Errorf("EntitiesFormat = %q, want lbry-entities/1", EntitiesFormat)
+	}
+	if entitiesDomain != "lbry-entities/rows/1\n" {
+		t.Errorf("entitiesDomain = %q, want lbry-entities/rows/1\\n", entitiesDomain)
+	}
+	if !strings.HasPrefix(entitiesDomain, "lbry-entities/") {
+		t.Errorf("entities domain %q left the project namespace", entitiesDomain)
+	}
 }
 
 // TestWriteWinnersRoundTrip pins that a written winners file loads back with
@@ -372,5 +385,160 @@ func TestWriteWinnersRoundTrip(t *testing.T) {
 	}
 	if _, _, err := LoadWinners(dir); err == nil {
 		t.Fatal("LoadWinners accepted a tampered winners file")
+	}
+}
+
+// TestWriteEntitiesGroupsByClaimID pins that WriteEntities groups event rows
+// into one row per name with claims grouped by claim id, and that the manifest
+// binds the file to the checkpoint state. It exercises every grouping rule at
+// once: independent claims under one name, updates joining their claim, spend
+// rows attaching by claim id even though their name field is empty, supports
+// staying out, unresolved spends and orphans dropping, winner flags landing on
+// the matching claim only, and sort order of names, claims, and records.
+func TestWriteEntitiesGroupsByClaimID(t *testing.T) {
+	dir := t.TempDir()
+	events := []chain.Event{
+		{Height: 10, TxID: "tx-a1", Vout: 0, Op: "claim_name", Name: "a", ClaimID: "c-a1", Amount: 100},
+		{Height: 12, TxID: "tx-a2", Vout: 0, Op: "claim_name", Name: "a", ClaimID: "c-a2", Amount: 200},
+		{Height: 14, TxID: "tx-a3", Vout: 0, Op: "update_claim", Name: "a", ClaimID: "c-a1", Amount: 150},
+		// A spend row carries no name; it attaches by claim id. Its txid is the
+		// spent outpoint's txid, which here equals the create row's txid.
+		{Height: 16, TxID: "tx-a1", Vout: 0, Op: "claim_spend", ClaimID: "c-a1", Resolved: true, SpendTxID: "tx-sp"},
+		// A support is a bet on the claim, not a record of it.
+		{Height: 18, TxID: "tx-s1", Vout: 0, Op: "support_claim", Name: "a", ClaimID: "c-a1", Amount: 5},
+		// An unresolved spend carries no claim id and attaches to nothing.
+		{Height: 20, TxID: "tx-x", Vout: 1, Op: "claim_spend", Resolved: false, SpendTxID: "tx-sp2"},
+		// A spend of a claim this coverage never saw created attaches to nothing.
+		{Height: 22, TxID: "tx-orphan", Vout: 0, Op: "claim_spend", ClaimID: "c-orphan", Resolved: true, SpendTxID: "tx-sp3"},
+		// name b: one claim, flagged by the winners map.
+		{Height: 11, TxID: "tx-b1", Vout: 0, Op: "claim_name", Name: "b", ClaimID: "c-b1", Amount: 50},
+	}
+	// The winner of name a is its second claim, so the flag must land on c-a2
+	// and not on the first-seen claim.
+	winners := map[string]Winner{
+		"a": {Name: "a", ClaimID: "c-a2"},
+		"b": {Name: "b", ClaimID: "c-b1"},
+	}
+	m, err := WriteEntities(dir, events, winners, 30, 7, "tiphash")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(EntitiesPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entities []Entity
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var e Entity
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("decode entity row: %v", err)
+		}
+		entities = append(entities, e)
+	}
+	if len(entities) != 2 {
+		t.Fatalf("entity rows = %d, want 2:\n%s", len(entities), data)
+	}
+	if entities[0].Name != "a" || entities[1].Name != "b" {
+		t.Fatalf("rows not sorted by name: %q then %q", entities[0].Name, entities[1].Name)
+	}
+
+	a := entities[0]
+	if len(a.Claims) != 2 {
+		t.Fatalf("name a claims = %d, want 2", len(a.Claims))
+	}
+	c1, c2 := a.Claims[0], a.Claims[1]
+	if c1.ClaimID != "c-a1" || c2.ClaimID != "c-a2" {
+		t.Fatalf("claims not sorted by claim id: %q then %q", c1.ClaimID, c2.ClaimID)
+	}
+	if c1.Winner || !c2.Winner {
+		t.Errorf("winner flags = c-a1 %v, c-a2 %v; want false then true", c1.Winner, c2.Winner)
+	}
+	// create, update, and the spend of the create outpoint: three records in
+	// height order, the support excluded.
+	if len(c1.Records) != 3 {
+		t.Fatalf("c-a1 records = %d, want 3", len(c1.Records))
+	}
+	for i, want := range []struct {
+		height int64
+		txid   string
+		op     string
+	}{
+		{10, "tx-a1", "claim_name"},
+		{14, "tx-a3", "update_claim"},
+		{16, "tx-a1", "claim_spend"},
+	} {
+		r := c1.Records[i]
+		if r.Height != want.height || r.TxID != want.txid || r.Op != want.op {
+			t.Errorf("record %d = %+v, want height %d txid %s op %s", i, r, want.height, want.txid, want.op)
+		}
+	}
+	if len(c2.Records) != 1 || c2.Records[0].TxID != "tx-a2" {
+		t.Fatalf("c-a2 records = %+v, want one tx-a2 row", c2.Records)
+	}
+
+	b := entities[1]
+	if len(b.Claims) != 1 || !b.Claims[0].Winner || b.Claims[0].ClaimID != "c-b1" {
+		t.Fatalf("name b = %+v, want one winning claim c-b1", b)
+	}
+
+	// Manifest: binding, counts, and a root that matches the file under the
+	// pinned domain.
+	if m.Format != EntitiesFormat || m.Height != 30 || m.TrieHeight != 7 || m.TipHash != "tiphash" {
+		t.Errorf("manifest = %+v, want format %s height 30 trie height 7 tip tiphash", m, EntitiesFormat)
+	}
+	if m.NameCount != 2 || m.ClaimCount != 3 {
+		t.Errorf("manifest counts = names %d claims %d, want 2 and 3", m.NameCount, m.ClaimCount)
+	}
+	h := sha256.New()
+	h.Write([]byte(entitiesDomain))
+	h.Write(data)
+	if hex.EncodeToString(h.Sum(nil)) != m.Root {
+		t.Errorf("manifest root does not match the file under %q", entitiesDomain)
+	}
+
+	info, err := os.Stat(EntitiesPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Errorf("entities.jsonl mode = %v, want 0644", info.Mode().Perm())
+	}
+}
+
+// TestEntitiesBound pins the binding check the daemon reconciles against: a
+// freshly written file is bound; a stale triple, a tampered file, or a missing
+// manifest is not. The tampering step proves the root check fires rather than
+// the check passing by accident.
+func TestEntitiesBound(t *testing.T) {
+	dir := t.TempDir()
+	events := []chain.Event{
+		{Height: 5, TxID: "tx1", Vout: 0, Op: "claim_name", Name: "n", ClaimID: "c1"},
+	}
+	if _, err := WriteEntities(dir, events, nil, 10, 3, "tip"); err != nil {
+		t.Fatal(err)
+	}
+	if !EntitiesBound(dir, 10, 3, "tip") {
+		t.Error("freshly written entities reported unbound")
+	}
+	if EntitiesBound(dir, 11, 3, "tip") {
+		t.Error("height mismatch reported bound")
+	}
+	if EntitiesBound(dir, 10, 4, "tip") {
+		t.Error("trie height mismatch reported bound")
+	}
+	if EntitiesBound(dir, 10, 3, "other") {
+		t.Error("tip hash mismatch reported bound")
+	}
+
+	if err := os.WriteFile(EntitiesPath(dir), []byte("tampered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if EntitiesBound(dir, 10, 3, "tip") {
+		t.Error("tampered entities reported bound")
+	}
+
+	if EntitiesBound(t.TempDir(), 10, 3, "tip") {
+		t.Error("missing entities reported bound")
 	}
 }
