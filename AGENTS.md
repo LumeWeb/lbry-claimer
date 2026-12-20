@@ -64,15 +64,17 @@ defaults, then YAML, then environment, with `ErrorUnused: true`. There is no hot
 reload.
 
 **Directory naming.** `scan.RangeDir` and `scan.RangeDirName` are the only
-source of the range directory shape. Never build one by hand.
+source of the range directory shape. Never build one by hand. The index lives
+beside the ranges: `index.Dir` and `index.ManifestPath` own that shape.
 
 **Structs.** Keep only fields something reads.
 
 **Commitment identities.** `scan.Format`, `headerDomain`, and `eventDomain` are
-written into every manifest and hashed into every root.
-`TestCommitmentIdentities` pins them. Changing one invalidates every range
-already written, so change it only with the user's approval. The same applies to
-the wire User-Agent.
+written into every manifest and hashed into every root. `index.Format` and the
+three view domains in `internal/index` follow the same rule.
+`TestCommitmentIdentities` pins them. Changing one invalidates every range or
+index already written, so change it only with the user's approval. The same
+applies to the wire User-Agent.
 
 **CLI surface.** Renaming a flag, command, or default changes the surface. Ask
 first; do not do it unilaterally.
