@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -76,6 +77,20 @@ func Verify(dir string) (*Manifest, error) {
 	}
 	if eventRoot != m.EventRoot {
 		return nil, fmt.Errorf("event root %s, manifest says %s", eventRoot, m.EventRoot)
+	}
+	if m.ValueRoot != "" {
+		valued := 0
+		for _, ev := range events {
+			if ev.ValueLen > 0 {
+				valued++
+			}
+		}
+		if valued != m.ValueCount {
+			return nil, fmt.Errorf("value count %d, events carry %d valued rows", m.ValueCount, valued)
+		}
+		if err := verifyValues(filepath.Join(dir, valuesName), m); err != nil {
+			return nil, err
+		}
 	}
 	if err := claim.CheckSpendEvents(events); err != nil {
 		return nil, err
@@ -178,6 +193,40 @@ func verifyEvents(path string, from, to int64) (string, []chain.Event, error) {
 		return "", nil, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), out, nil
+}
+
+// verifyValues walks the length-prefixed records in values.bin and checks the
+// file against the manifest: every record must fit inside the file, the record
+// count must match, and the root over the exact bytes must match. Structure is
+// checked before the root so a truncated file reports where it broke.
+func verifyValues(path string, m *Manifest) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	count := 0
+	for off := 0; off < len(raw); {
+		if len(raw)-off < 4 {
+			return fmt.Errorf("%s: %d trailing bytes without a length prefix", path, len(raw)-off)
+		}
+		n := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if n > len(raw)-off {
+			return fmt.Errorf("%s: record %d claims %d bytes, %d remain", path, count, n, len(raw)-off)
+		}
+		off += n
+		count++
+	}
+	if count != m.ValueCount {
+		return fmt.Errorf("value records %d, manifest says %d", count, m.ValueCount)
+	}
+	h := sha256.New()
+	h.Write([]byte(valueDomain))
+	h.Write(raw)
+	if root := hex.EncodeToString(h.Sum(nil)); root != m.ValueRoot {
+		return fmt.Errorf("value root %s, manifest says %s", root, m.ValueRoot)
+	}
+	return nil
 }
 
 func forEachLine(path string, fn func([]byte) error) error {

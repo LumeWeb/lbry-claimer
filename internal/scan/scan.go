@@ -5,9 +5,11 @@ package scan
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 
@@ -24,16 +26,18 @@ const (
 	// invalidates every range already written, which is free now and expensive
 	// once the archive is distributed.
 	Format = "lbry-index/1"
-	// headerDomain, eventDomain, and txidDomain are hashed in front of the
-	// bytes each root covers, so no root can be mistaken for another and none
-	// can be reinterpreted as describing something else.
+	// headerDomain, eventDomain, txidDomain, and valueDomain are hashed in
+	// front of the bytes each root covers, so no root can be mistaken for
+	// another and none can be reinterpreted as describing something else.
 	headerDomain = "lbry-index/headers/1\n"
 	eventDomain  = "lbry-index/events/1\n"
 	txidDomain   = "lbry-index/txids/1\n"
+	valueDomain  = "lbry-index/values/1\n"
 	manifestName = "manifest.json"
 	headersName  = "headers.bin"
 	eventsName   = "events.jsonl"
 	txidsName    = "txids.jsonl"
+	valuesName   = "values.bin"
 )
 
 // HeaderRecord is the in-memory form of a block header. Only the fields that
@@ -76,7 +80,9 @@ type Manifest struct {
 	HeaderRoot  string `json:"header_root"`
 	EventCount  int    `json:"event_count"`
 	EventRoot   string `json:"event_root"`
-	TxIDRoot    string `json:"txid_root"` // root over the exact txids.jsonl lines
+	TxIDRoot    string `json:"txid_root"`   // root over the exact txids.jsonl lines
+	ValueCount  int    `json:"value_count"` // records in values.bin, one per event that carries a value
+	ValueRoot   string `json:"value_root"`  // root over the exact values.bin bytes; empty when none were stored
 }
 
 type Scanner struct {
@@ -195,6 +201,10 @@ func Write(dir string, r *Result) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	valueCount, valueRoot, err := writeValues(filepath.Join(dir, valuesName), r.Events)
+	if err != nil {
+		return nil, err
+	}
 	m := &Manifest{
 		Format:      Format,
 		From:        r.From,
@@ -206,6 +216,8 @@ func Write(dir string, r *Result) (*Manifest, error) {
 		EventCount:  len(r.Events),
 		EventRoot:   eventRoot,
 		TxIDRoot:    txidRoot,
+		ValueCount:  valueCount,
+		ValueRoot:   valueRoot,
 	}
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -279,6 +291,42 @@ func writeEvents(path string, events []chain.Event) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// writeValues stores the raw claim value of every event that carries one, in
+// event order, as records of a 4-byte little-endian length followed by the
+// bytes, and returns the record count and the root over the exact file bytes.
+// A reader can recompute any record's offset from the value_len fields in
+// events.jsonl alone -- the offset of record k is the sum of 4+value_len over
+// the valued events before it -- so no offset index is stored. Ranges with no
+// valued events store nothing and report an empty root, which is also how a
+// manifest written before values existed reads.
+func writeValues(path string, events []chain.Event) (int, string, error) {
+	var buf []byte
+	count := 0
+	for _, ev := range events {
+		if len(ev.Value) == 0 {
+			continue
+		}
+		if len(ev.Value) > math.MaxUint32 {
+			return 0, "", fmt.Errorf("value of %d bytes exceeds the u32 length prefix", len(ev.Value))
+		}
+		var prefix [4]byte
+		binary.LittleEndian.PutUint32(prefix[:], uint32(len(ev.Value)))
+		buf = append(buf, prefix[:]...)
+		buf = append(buf, ev.Value...)
+		count++
+	}
+	if count == 0 {
+		return 0, "", nil
+	}
+	h := sha256.New()
+	h.Write([]byte(valueDomain))
+	h.Write(buf)
+	if err := writeAtomic(path, buf); err != nil {
+		return 0, "", err
+	}
+	return count, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func writeAtomic(path string, data []byte) error {
