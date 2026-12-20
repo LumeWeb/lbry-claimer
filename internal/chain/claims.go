@@ -60,34 +60,36 @@ type BlockInfo struct {
 }
 
 // ExtractBlock parses a raw block, verifies its transaction merkle root, and
-// extracts claim outputs. The raw bytes are not retained.
-func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, error) {
+// extracts claim outputs. The raw bytes are not retained; the parsed
+// transactions come back alongside the info so callers that need them feed
+// consumers like the claim trie without re-parsing the block.
+func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, []*wire.MsgTx, error) {
 	var block wire.MsgBlock
 	if err := block.Deserialize(bytes.NewReader(raw)); err != nil {
-		return nil, fmt.Errorf("deserialize block: %w", err)
+		return nil, nil, fmt.Errorf("deserialize block: %w", err)
 	}
 
 	if err := VerifyPoW(&block.Header); err != nil {
-		return nil, fmt.Errorf("proof of work at %d: %w", height, err)
+		return nil, nil, fmt.Errorf("proof of work at %d: %w", height, err)
 	}
 
 	blockHash := block.BlockHash().String()
 	if expectHash != "" && blockHash != expectHash {
-		return nil, fmt.Errorf("block hash mismatch: got %s want %s", blockHash, expectHash)
+		return nil, nil, fmt.Errorf("block hash mismatch: got %s want %s", blockHash, expectHash)
 	}
 
 	txids := txIDs(block.Transactions)
 	if root := MerkleRootFromIDs(txids); root != block.Header.MerkleRoot {
-		return nil, fmt.Errorf("merkle root mismatch at %d: computed %s header %s",
+		return nil, nil, fmt.Errorf("merkle root mismatch at %d: computed %s header %s",
 			height, root.String(), block.Header.MerkleRoot.String())
 	}
 
 	var hdr bytes.Buffer
 	if err := block.Header.Serialize(&hdr); err != nil {
-		return nil, fmt.Errorf("serialize header: %w", err)
+		return nil, nil, fmt.Errorf("serialize header: %w", err)
 	}
 	if hdr.Len() != HeaderSize {
-		return nil, fmt.Errorf("unexpected header length %d", hdr.Len())
+		return nil, nil, fmt.Errorf("unexpected header length %d", hdr.Len())
 	}
 
 	info := &BlockInfo{
@@ -143,7 +145,7 @@ func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, erro
 		}
 	}
 
-	return info, nil
+	return info, block.Transactions, nil
 }
 
 func isClaimOpcode(op byte) bool {

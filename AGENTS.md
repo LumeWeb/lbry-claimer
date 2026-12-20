@@ -5,14 +5,9 @@ How to work in this repository. Read this before changing code.
 ## What this is
 
 `lbry-claimer` is a Go experiment that streams raw LBRY blocks and writes verifiable
-claim ranges. It is not a production archive and has no releases. The work lives
-on `vibe/claim-index-rebuild-1`, an orphan branch with no remote configured.
-
-`main` is not the working branch. It holds one commit and no Go files. Do not
-merge into it and do not treat it as a baseline.
-
-Two other branches exist as reference only and must not be merged:
-`design/v2-modular-index` and `vibe/claim-index-probe`.
+claim ranges. It is not a production archive and has no releases. Work lands on
+feature branches cut from `develop`, and pull requests merge into `develop`;
+`develop` is the integration branch.
 
 ## Commands
 
@@ -41,13 +36,12 @@ reading the code.
 
 ## Git
 
-- Never push. No remote is configured.
+- Feature branches off `develop`; pull requests merge into `develop`. Never
+  commit to `develop` directly.
 - Never `git add -A`. Name every path explicitly.
 - One commit per milestone.
 - Inspect a branch before checking it out or running anything destructive. Do
   not assume what a branch contains.
-- A vibe guard is installed at `.git/opsis-vibe/guard.py`, with `post-commit`
-  and `pre-push` hooks. It has no `unprotect` command.
 
 ## Conventions
 
@@ -66,6 +60,13 @@ reload.
 **Directory naming.** `scan.RangeDir` and `scan.RangeDirName` are the only
 source of the range directory shape. Never build one by hand. The index lives
 beside the ranges: `index.Dir` and `index.ManifestPath` own that shape.
+
+**Trie state.** `trie.Dir` owns the claim trie directory beside the ranges, and
+`trie.CheckpointPath` the resume checkpoint inside it. The trie is fed only
+after a range and its index are durable. The checkpoint binds height and tip
+hash to the last verified range; missing or mismatched state is rebuilt from
+verified coverage, and a trie ahead of its checkpoint is rewound with lbcd's
+`ResetHeight`.
 
 **Structs.** Keep only fields something reads.
 
@@ -100,9 +101,8 @@ fix a comment it had not touched, and a later commit had to correct it.
 
 ## Not built, deliberately
 
-No workers, no checkpoint file beyond the verified ranges on disk, no claimtrie
-state, no publication, no signing, no sharding, no config reload, no metadata
-decoding, no DHT or swarm client.
+No workers, no publication, no signing, no sharding, no config reload, no
+metadata decoding, no DHT or swarm client.
 
 Each of these was cut on purpose. Add one only when a measurement or a consumer
 demands it, and say which.

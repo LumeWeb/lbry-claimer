@@ -111,6 +111,22 @@ walk skips it.
 The whole index is rewritten after each range. Incremental updates are not
 built.
 
+## What the trie holds
+
+The daemon feeds lbcd's claim trie as it scans, keeping the state needed to
+resolve which claim wins a name. Its data lives under `scan.data_dir/trie`,
+beside the ranges and the index, with a resume checkpoint inside. The directory
+does not parse as a range, so the range walk skips it.
+
+The trie is committed only after a range and its index are durable, and the
+checkpoint records the chain height and tip hash of the last verified range. A
+restart trusts state only when both match what is on disk. Missing or mismatched
+state is rebuilt by re-fetching every block of the verified coverage; a trie
+left ahead of its checkpoint by a crash is rewound with lbcd's `ResetHeight`.
+
+Winners are only as complete as the coverage below them: an archive that starts
+above genesis has a trie that starts at its floor, like its event log.
+
 ## What verification checks
 
 The daemon verifies every range as it writes it, and at startup it re-checks

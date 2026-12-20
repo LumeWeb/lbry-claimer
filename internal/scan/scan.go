@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/lbryio/lbcd/wire"
+
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/claim"
 	"go.lumeweb.com/lbry-claimer/internal/source"
@@ -82,6 +84,10 @@ type Scanner struct {
 	// seed holds claim events from ranges already on disk. It is replayed into
 	// the spend index before scanning so a spend of an earlier claim resolves.
 	seed []chain.Event
+	// OnBlock, when set, receives every block's parsed transactions as the
+	// range is scanned, after its header links check out. The daemon uses it to
+	// feed the claim trie without re-parsing; a non-nil error fails the range.
+	OnBlock func(height int64, txs []*wire.MsgTx) error
 }
 
 func New(src source.BlockSource) *Scanner { return &Scanner{src: src} }
@@ -106,7 +112,7 @@ func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("block %d: %w", height, err)
 		}
-		info, err := chain.ExtractBlock(height, raw, hash)
+		info, txs, err := chain.ExtractBlock(height, raw, hash)
 		if err != nil {
 			return nil, fmt.Errorf("block %d: %w", height, err)
 		}
@@ -132,6 +138,11 @@ func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 		}
 		if txids != nil {
 			res.TxIDBlocks = append(res.TxIDBlocks, *txids)
+		}
+		if s.OnBlock != nil {
+			if err := s.OnBlock(height, txs); err != nil {
+				return nil, fmt.Errorf("block %d: %w", height, err)
+			}
 		}
 	}
 	if err := claim.CheckSpendEvents(res.Events); err != nil {
