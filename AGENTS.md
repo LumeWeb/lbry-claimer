@@ -66,13 +66,17 @@ beside the ranges: `index.Dir` and `index.ManifestPath` own that shape.
 after a range and its index are durable. The checkpoint binds height and tip
 hash to the last verified range; missing or mismatched state is rebuilt from
 verified coverage, and a trie ahead of its checkpoint is rewound with lbcd's
-`ResetHeight`.
+`ResetHeight`. `trie.WinnersPath` and `trie.WinnersManifestPath` own the winner
+view beside the checkpoint: one row per winning name, rewritten after each
+range's checkpoint, bound to the same height-and-tip-hash triple, and rebuilt
+from verified coverage when stale or missing.
 
 **Structs.** Keep only fields something reads.
 
 **Commitment identities.** `scan.Format`, `headerDomain`, `eventDomain`, and
 `txidDomain` are written into every manifest and hashed into every root. `index.Format` and the
-three view domains in `internal/index` follow the same rule.
+three view domains in `internal/index` follow the same rule, as do
+`trie.WinnersFormat` and the winners domain.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
 index already written, so change it only with the user's approval. The same
 applies to the wire User-Agent.

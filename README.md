@@ -124,6 +124,12 @@ restart trusts state only when both match what is on disk. Missing or mismatched
 state is rebuilt by re-fetching every block of the verified coverage; a trie
 left ahead of its checkpoint by a crash is rewound with lbcd's `ResetHeight`.
 
+Beside the checkpoint the daemon writes the winner view: one row per name whose
+best claim is active, with display-order identifiers matching the event rows.
+It is rewritten after each range's checkpoint and bound to the same height and
+tip hash; a stale or missing file is rebuilt from verified coverage rather than
+failing.
+
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 

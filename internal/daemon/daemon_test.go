@@ -730,3 +730,153 @@ func TestAddressNamesTheEndpoint(t *testing.T) {
 		t.Errorf("address() = %q, want the fixture directory", got)
 	}
 }
+
+// spendsFixture pins measured facts of the spends fixture window: the claim
+// created at 145151 wins its name through the end of the window (trie height
+// 11), and the window ends at tip 145161. These are fixture measurements, not
+// production naming.
+const (
+	spendsDir     = "../source/testdata/spends"
+	spendsFrom    = 145151
+	spendsTip     = 145161
+	spendsName    = "ucberkeley-vHUDJ4w4GHg"
+	spendsClaimID = "aabf0146c1523b4319ed74f062263225db62e086"
+	spendsAmount  = int64(100000000)
+)
+
+// TestRunWritesWinnerView runs the daemon over the spends fixture and asserts
+// what the winner view says: a row for the winning name bound to the last
+// checkpoint, with display-order identifiers that match the event rows. It then
+// corrupts the winners file and restarts, proving the rebuild path restores it
+// from the trie instead of failing or exporting an empty view.
+func TestRunWritesWinnerView(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	// With Depth 4 the ranges are 145151..145154, 145155..145158, and the
+	// partial last range 145159..145161; reaching its directory proves the tip.
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	// First run: scan the window; the winners file lands in the trie directory.
+	runToTip(New(cfg, lv.Logger, src))
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := ranges[len(ranges)-1]
+	trieDir := trie.Dir(cfg.Scan.DataDir)
+
+	data, err := os.ReadFile(trie.WinnersPath(trieDir))
+	if err != nil {
+		t.Fatalf("read winners file: %v", err)
+	}
+	var winner *trie.Winner
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var w trie.Winner
+		if err := json.Unmarshal([]byte(line), &w); err != nil {
+			t.Fatalf("decode winner row: %v", err)
+		}
+		if w.Name == spendsName {
+			winner = &w
+		}
+	}
+	if winner == nil {
+		t.Fatalf("no winner row for %q in:\n%s", spendsName, data)
+	}
+	if winner.ClaimID != spendsClaimID || winner.Amount != spendsAmount || winner.Vout != 0 {
+		t.Fatalf("winner row = %+v, want claim %s amount %d vout 0", *winner, spendsClaimID, spendsAmount)
+	}
+
+	// The manifest binds the file to the last checkpoint and counts its rows.
+	md, err := os.ReadFile(trie.WinnersManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read winners manifest: %v", err)
+	}
+	var m trie.WinnersManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		t.Fatalf("decode winners manifest: %v", err)
+	}
+	if m.Format != trie.WinnersFormat || m.Height != last.To || m.TipHash != last.Manifest.TipHash {
+		t.Fatalf("winners manifest = %+v, want format %s height %d tip %s",
+			m, trie.WinnersFormat, last.To, last.Manifest.TipHash)
+	}
+	if m.TrieHeight != int64(spendsTip-spendsFrom+1) {
+		t.Fatalf("winners manifest trie height = %d, want %d", m.TrieHeight, spendsTip-spendsFrom+1)
+	}
+	if m.Count != len(strings.Split(strings.TrimSpace(string(data)), "\n")) {
+		t.Fatalf("manifest count = %d, file rows differ", m.Count)
+	}
+
+	// Display order matches the event log: some row across the verified ranges
+	// carries the same txid and vout as the winner. The winning outpoint is the
+	// claim's latest update, which may sit in any range, so every range is read.
+	found := false
+	for _, rg := range ranges {
+		events, err := scan.ReadEvents(rg.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range events {
+			if ev.ClaimID == winner.ClaimID && ev.TxID == winner.TxID && ev.Vout == winner.Vout {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no event row matches the winner row (txid %s vout %d)", winner.TxID, winner.Vout)
+	}
+
+	// Corrupt the winners file and restart: the daemon must rebuild it from
+	// the trie rather than fail or export nothing.
+	if err := os.WriteFile(trie.WinnersPath(trieDir), []byte("not json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src2, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src2))
+
+	data2, err := os.ReadFile(trie.WinnersPath(trieDir))
+	if err != nil {
+		t.Fatalf("read rebuilt winners file: %v", err)
+	}
+	if !strings.Contains(string(data2), spendsName) || !strings.Contains(string(data2), spendsClaimID) {
+		t.Fatalf("rebuilt winners file lost the fixture winner:\n%s", data2)
+	}
+}
