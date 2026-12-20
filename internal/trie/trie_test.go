@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -610,7 +612,7 @@ func TestWriteWinnersShardsRoundTrip(t *testing.T) {
 		}
 	}
 	for slot := 0; slot < 1<<shardBits; slot++ {
-		_, err := os.Stat(filepath.Join(WinnersShardsDir(dir), fmt.Sprintf("%04d.jsonl", slot)))
+		_, err := os.Stat(filepath.Join(WinnersShardsDir(dir), shardFileName(slot)))
 		if occupied[slot] && err != nil {
 			t.Errorf("occupied slot %d has no file", slot)
 		}
@@ -628,6 +630,60 @@ func TestWriteWinnersShardsRoundTrip(t *testing.T) {
 		if fi.Mode().Perm() != 0o644 {
 			t.Errorf("shard %s mode = %v, want 0644", s.File, fi.Mode().Perm())
 		}
+	}
+}
+
+// TestWriteWinnersShardsPrunesUnoccupied pins that a rewrite removes the slot
+// files of slots whose last winner left: the departed name's file is gone, the
+// manifest lists exactly the occupied slots of the new write, and the departed
+// name resolves to no winner while the kept one still does.
+func TestWriteWinnersShardsPrunesUnoccupied(t *testing.T) {
+	dir := t.TempDir()
+	keepName := "alpha"
+	dropName := ""
+	for _, cand := range []string{"beta", "gamma", "delta", "epsilon"} {
+		if winnerSlot(cand, shardBits) != winnerSlot(keepName, shardBits) {
+			dropName = cand
+			break
+		}
+	}
+	if dropName == "" {
+		t.Fatal("no candidate name hashes to a slot distinct from the kept name")
+	}
+
+	first := map[string]Winner{
+		keepName: {Name: keepName, ClaimID: "c1", TxID: "t1", Vout: 0, Amount: 1},
+		dropName: {Name: dropName, ClaimID: "c2", TxID: "t2", Vout: 0, Amount: 2},
+	}
+	if _, err := WriteWinnersShards(dir, first, 10, 3, "tip-a"); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	dropSlot := winnerSlot(dropName, shardBits)
+	dropPath := filepath.Join(WinnersShardsDir(dir), shardFileName(dropSlot))
+	if _, err := os.Stat(dropPath); err != nil {
+		t.Fatalf("departed name's slot file missing before second write: %v", err)
+	}
+
+	second := map[string]Winner{
+		keepName: {Name: keepName, ClaimID: "c1", TxID: "t1", Vout: 0, Amount: 1},
+	}
+	m2, err := WriteWinnersShards(dir, second, 20, 4, "tip-b")
+	if err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+	for _, s := range m2.Slots {
+		if s.Slot == dropSlot {
+			t.Errorf("departed name's slot %d still listed in the manifest", s.Slot)
+		}
+	}
+	if _, err := os.Stat(dropPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("stale slot file survived the prune (stat err: %v)", err)
+	}
+	if w, ok, err := LookupWinner(dir, dropName); ok || err != nil {
+		t.Errorf("departed name must resolve to no winner, got winner=%+v ok=%v err=%v", w, ok, err)
+	}
+	if w, ok, err := LookupWinner(dir, keepName); !ok || err != nil || w.ClaimID != "c1" {
+		t.Errorf("kept name must still resolve: winner=%+v ok=%v err=%v", w, ok, err)
 	}
 }
 

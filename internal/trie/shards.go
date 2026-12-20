@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -140,6 +142,32 @@ func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeigh
 			SHA256: hex.EncodeToString(sum[:]),
 		})
 	}
+
+	// A slot whose last winner left must not keep a file. Prune every slot file
+	// absent from the new occupied set so the directory holds exactly one file
+	// per occupied slot after this write. Only files matching this writer's own
+	// naming are removed; temporary files and anything else are left alone.
+	keep := make(map[int]bool, len(slots))
+	for _, slot := range slots {
+		keep[slot] = true
+	}
+	entries, err := os.ReadDir(WinnersShardsDir(dir))
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		slot, ok := parseShardName(e.Name())
+		if !ok || keep[slot] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(WinnersShardsDir(dir), e.Name())); err != nil {
+			return nil, fmt.Errorf("prune stale winner shard %q: %w", e.Name(), err)
+		}
+	}
+
 	md, err := json.Marshal(m)
 	if err != nil {
 		return nil, fmt.Errorf("marshal winners shards manifest: %w", err)
@@ -151,6 +179,26 @@ func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeigh
 }
 
 func shardFileName(slot int) string { return fmt.Sprintf("%04d.jsonl", slot) }
+
+// parseShardName reports whether name is this writer's slot file for slot. It
+// accepts exactly the four-digit .jsonl shape shardFileName produces, so
+// temporary files and anything else in the directory are never matched.
+func parseShardName(name string) (int, bool) {
+	base := strings.TrimSuffix(name, ".jsonl")
+	if base == name || len(base) != 4 {
+		return 0, false
+	}
+	for i := 0; i < len(base); i++ {
+		if base[i] < '0' || base[i] > '9' {
+			return 0, false
+		}
+	}
+	slot, err := strconv.Atoi(base)
+	if err != nil || slot < 0 || slot >= 1<<shardBits {
+		return 0, false
+	}
+	return slot, true
+}
 
 // WinnersShardsBound reports whether the sharded winner view in dir is bound to
 // the given checkpoint state: its manifest matches height, trieHeight, and
