@@ -199,12 +199,8 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	// extractor and the trie exactly as they were.
 	r.ext.Begin()
 	var pending [][]change.Change
-	r.scan.OnBlock = func(height int64, raw []byte) error {
-		var block wire.MsgBlock
-		if err := block.Deserialize(bytes.NewReader(raw)); err != nil {
-			return fmt.Errorf("deserialize block %d for trie: %w", height, err)
-		}
-		chgs, err := r.ext.ChangesForBlock(block.Transactions)
+	r.scan.OnBlock = func(height int64, txs []*wire.MsgTx) error {
+		chgs, err := r.ext.ChangesForBlock(txs)
 		if err != nil {
 			return fmt.Errorf("trie changes for block %d: %w", height, err)
 		}
