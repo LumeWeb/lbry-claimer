@@ -152,6 +152,11 @@ func (r *Runner) Run(ctx context.Context) error {
 			// A failed range must not skip blocks. Log and retry the same
 			// height on the next tick.
 			r.log.Error("scan range failed", zap.Int64("height", next), zap.Error(err))
+			// The failed attempt may have consumed spend state for claims from
+			// before the range; re-seed so the retry starts from the same state
+			// the first attempt did. Replay is idempotent, and r.events holds
+			// exactly the verified coverage below next.
+			r.scan.Seed(r.events)
 		}
 		select {
 		case <-ctx.Done():
