@@ -9,8 +9,13 @@ import (
 	"github.com/lbryio/lbcd/wire"
 )
 
+const (
+	checkpointName        = "checkpoint.gob"
+	checkpointTempPattern = ".claimer-checkpoint-*"
+)
+
 // CheckpointPath is where the resume checkpoint lives inside a trie directory.
-func CheckpointPath(dir string) string { return filepath.Join(dir, "checkpoint.gob") }
+func CheckpointPath(dir string) string { return filepath.Join(dir, checkpointName) }
 
 // Checkpoint is the replay state that lbcd's trie does not keep in memory:
 // the unspent claim-output scripts. Height and TrieHeight record the chain
@@ -48,7 +53,7 @@ func SaveCheckpoint(path string, cp Checkpoint) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".claimer-checkpoint-*")
+	f, err := os.CreateTemp(dir, checkpointTempPattern)
 	if err != nil {
 		return err
 	}
