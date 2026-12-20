@@ -216,6 +216,171 @@ func TestRunRebuildsTrieOnCheckpointHashMismatch(t *testing.T) {
 	}
 }
 
+// TestRunRebuildsTrieWhenBehindCheckpoint checks that a checkpoint claiming
+// more appended blocks than the trie repositories hold is rebuilt rather than
+// aborting the start. The trie repositories and the checkpoint are not written
+// in a coordinated order, so a crash can leave exactly this state; here the
+// repositories are absent entirely, which any shorter persisted trie resembles.
+func TestRunRebuildsTrieWhenBehindCheckpoint(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Scan.Start = -1
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := scan.New(src).Scan(context.Background(), 145000, 145003)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := scan.RangeDir(cfg.Scan.DataDir, 145000, 145003)
+	if _, err := scan.Write(dir, res); err != nil {
+		t.Fatal(err)
+	}
+	// Height and hash match the pre-written range; the trie height does not:
+	// no trie state exists yet, so a checkpoint claiming nine appended blocks
+	// is behind whatever the repositories hold.
+	fake := trie.Checkpoint{
+		Height:     145003,
+		TrieHeight: 9,
+		Hash:       res.TipHash(),
+	}
+	if err := trie.SaveCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)), fake); err != nil {
+		t.Fatal(err)
+	}
+
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
+
+	want := scan.RangeDirName(145008, 145010)
+	deadline := time.After(15 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon stopped before the tip: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("daemon did not reach the fixture tip after rebuild")
+		}
+	}
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastRange := ranges[len(ranges)-1]
+	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Height != lastRange.To || cp.Hash != lastRange.Manifest.TipHash {
+		t.Fatalf("checkpoint height/hash = %d/%s, want %d/%s",
+			cp.Height, cp.Hash, lastRange.To, lastRange.Manifest.TipHash)
+	}
+	// Rebuild fed 145000..145003 and the scan fed 145004..145010: eleven
+	// appended blocks; the inflated checkpoint height is gone.
+	if cp.TrieHeight != 11 {
+		t.Fatalf("checkpoint trie height = %d, want 11", cp.TrieHeight)
+	}
+}
+
+// TestRunDropsOrphanTrieWithoutRanges checks that trie state left by an
+// earlier history is discarded when no verified ranges remain: the daemon must
+// not stack new coverage on top of state it cannot tie to any range.
+func TestRunDropsOrphanTrieWithoutRanges(t *testing.T) {
+	cfg := fixtureConfig(t)
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		want := scan.RangeDirName(145008, 145010)
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	// First run: scan the fixture window; ranges, trie state, and index land
+	// in the data directory.
+	runToTip(New(cfg, lv.Logger, src))
+
+	// Remove every range directory; the trie state survives with no ranges to
+	// tie it to.
+	entries, err := os.ReadDir(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() == trie.DirName {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(cfg.Scan.DataDir, e.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Second run: no verified ranges, so the daemon starts empty and rescans
+	// the window. Stale trie state must not survive on top of it.
+	src2, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src2))
+
+	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Height != 145010 {
+		t.Fatalf("checkpoint height = %d, want 145010", cp.Height)
+	}
+	// The fixture window is eleven blocks; stale state would have made the
+	// trie height twenty-two.
+	if cp.TrieHeight != 11 {
+		t.Fatalf("checkpoint trie height = %d, want 11", cp.TrieHeight)
+	}
+}
+
 // TestRunExportsIndex checks the daemon exports the query views beside the
 // ranges. The index must cover the seeded events and the ranges the daemon
 // scans, and its directory must not disturb range discovery.

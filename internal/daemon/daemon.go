@@ -103,14 +103,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.seed(ranges, next); err != nil {
 		return err
 	}
-	if err := r.openTrie(ctx, ranges); err != nil {
-		return err
-	}
+	// Register the close before openTrie: a failure inside openTrie can leave
+	// an opened claim trie behind, and without the defer its repositories stay
+	// held.
 	defer func() {
 		if r.ct != nil {
 			r.ct.Close() // persists trie state; later calls would be undefined
 		}
 	}()
+	if err := r.openTrie(ctx, ranges); err != nil {
+		return err
+	}
 	r.log.Info("daemon started",
 		zap.String("source", r.cfg.Source.Type),
 		zap.String("address", r.address()),
@@ -322,20 +325,27 @@ func (r *Runner) startHeight(ctx context.Context, ranges []scan.Range) (int64, e
 }
 
 // openTrie opens the claim trie state for the verified coverage. With no
-// ranges it starts empty. With ranges it needs a checkpoint whose height and
+// ranges it starts empty, discarding any state left by an earlier history that
+// has no ranges to tie it to. With ranges it needs a checkpoint whose height and
 // tip hash match the last verified range — the hash rejects a checkpoint left
 // by a different chain history at the same heights; the trie is then validated
-// against that checkpoint and rewound with ResetHeight if a crash left it
-// ahead. Missing, unreadable, or mismatched state is rebuilt by re-fetching
-// every block of the coverage and feeding only the trie, so an archive written
-// before this state existed recovers without a wipe. Winners are only as
-// complete as the coverage: a floored archive's trie starts at its floor,
-// like its event log.
+// against that checkpoint: a crash can leave it ahead, which ResetHeight
+// rewinds, or behind, which forces a rebuild, because the trie repositories and
+// the checkpoint are not written in a coordinated order. Missing, unreadable,
+// or mismatched state is rebuilt by re-fetching every block of the coverage and
+// feeding only the trie, so an archive written before this state existed
+// recovers without a wipe. Winners are only as complete as the coverage: a
+// floored archive's trie starts at its floor, like its event log.
 func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 	dir := trie.Dir(r.cfg.Scan.DataDir)
 	cpPath := trie.CheckpointPath(dir)
 
 	if len(ranges) == 0 {
+		// No verified coverage: state on disk belongs to an earlier history and
+		// cannot be trusted against ranges that do not exist. Start empty.
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("clear orphan claim trie directory: %w", err)
+		}
 		ct, err := trie.Open(dir)
 		if err != nil {
 			return fmt.Errorf("open claim trie: %w", err)
@@ -346,37 +356,51 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 
 	lastRange := ranges[len(ranges)-1]
 	last := lastRange.To
-	cp, cpErr := trie.LoadCheckpoint(cpPath)
-	if cpErr == nil && cp.Height == last && cp.Hash == lastRange.Manifest.TipHash {
+
+	var reason string
+	if cp, cpErr := trie.LoadCheckpoint(cpPath); cpErr == nil && cp.Height == last && cp.Hash == lastRange.Manifest.TipHash {
 		ct, err := trie.Open(dir)
-		if err != nil {
-			return fmt.Errorf("open claim trie: %w", err)
-		}
 		switch {
+		case err != nil:
+			reason = fmt.Sprintf("open claim trie: %v", err)
 		case int64(ct.Height()) > cp.TrieHeight:
 			r.log.Warn("claimtrie is ahead of its checkpoint; rewinding",
 				zap.Int32("trie_height", ct.Height()),
 				zap.Int64("checkpoint_height", cp.TrieHeight))
 			if err := ct.ResetHeight(int32(cp.TrieHeight)); err != nil {
-				return fmt.Errorf("rewind claim trie: %w", err)
+				ct.Close()
+				reason = fmt.Sprintf("rewind claim trie: %v", err)
+			} else {
+				ext := trie.NewExtractor()
+				ext.LoadUTXOs(cp.UTXOs)
+				r.ct, r.ext = ct, ext
+				return nil
 			}
 		case int64(ct.Height()) < cp.TrieHeight:
-			return fmt.Errorf("claimtrie height %d is behind checkpoint %d; state cannot move forward", ct.Height(), cp.TrieHeight)
+			// The trie repositories and the checkpoint are not written in a
+			// coordinated order, so a crash can leave the trie shorter than its
+			// checkpoint. Rebuild rather than abort: the recovery below replays
+			// exactly this coverage.
+			h := ct.Height()
+			ct.Close()
+			reason = fmt.Sprintf("claimtrie height %d is behind checkpoint %d", h, cp.TrieHeight)
+		default:
+			ext := trie.NewExtractor()
+			ext.LoadUTXOs(cp.UTXOs)
+			r.ct, r.ext = ct, ext
+			return nil
 		}
-		ext := trie.NewExtractor()
-		ext.LoadUTXOs(cp.UTXOs)
-		r.ct, r.ext = ct, ext
-		return nil
-	}
-
-	reason := "checkpoint missing"
-	switch {
-	case cpErr != nil && !errors.Is(cpErr, os.ErrNotExist):
-		reason = fmt.Sprintf("checkpoint unreadable: %v", cpErr)
-	case cpErr == nil && cp.Height != last:
-		reason = fmt.Sprintf("checkpoint height %d does not match last verified range %d", cp.Height, last)
-	case cpErr == nil:
-		reason = fmt.Sprintf("checkpoint hash %s does not match last verified range tip %s", cp.Hash, lastRange.Manifest.TipHash)
+	} else {
+		switch {
+		case cpErr != nil && !errors.Is(cpErr, os.ErrNotExist):
+			reason = fmt.Sprintf("checkpoint unreadable: %v", cpErr)
+		case errors.Is(cpErr, os.ErrNotExist):
+			reason = "checkpoint missing"
+		case cp.Height != last:
+			reason = fmt.Sprintf("checkpoint height %d does not match last verified range %d", cp.Height, last)
+		default:
+			reason = fmt.Sprintf("checkpoint hash %s does not match last verified range tip %s", cp.Hash, lastRange.Manifest.TipHash)
+		}
 	}
 	r.log.Warn("claimtrie state unusable; rebuilding from verified coverage",
 		zap.String("reason", reason),
@@ -390,7 +414,7 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 		return fmt.Errorf("open claim trie: %w", err)
 	}
 	r.ct = ct
-	ext := trie.NewExtractor()
+	ext := trie.ForRebuild()
 	var lastHash string
 	for h := ranges[0].From; h <= last; h++ {
 		raw, hash, err := r.src.RawBlockAt(ctx, h)

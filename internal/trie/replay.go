@@ -58,12 +58,21 @@ type undoEntry struct {
 // the same height would silently skip spends whose outputs the failed attempt
 // already consumed from the map.
 type Extractor struct {
-	utxos map[wire.OutPoint][]byte
-	undo  []undoEntry
+	utxos      map[wire.OutPoint][]byte
+	undo       []undoEntry
+	recordUndo bool
 }
 
-// NewExtractor returns an extractor with an empty unspent set.
+// NewExtractor returns an extractor with an empty unspent set. Its mutations
+// are recorded for rollback.
 func NewExtractor() *Extractor {
+	return &Extractor{utxos: make(map[wire.OutPoint][]byte), recordUndo: true}
+}
+
+// ForRebuild returns an extractor that does not record undo entries. A rebuild
+// never rolls back, and recording every mutation across the whole coverage
+// would accumulate without bound on a full chain.
+func ForRebuild() *Extractor {
 	return &Extractor{utxos: make(map[wire.OutPoint][]byte)}
 }
 
@@ -112,7 +121,9 @@ func (e *Extractor) ChangesForBlock(txs []*wire.MsgTx) ([]change.Change, error) 
 				return nil, fmt.Errorf("spent claim script %s:%d: %w", prev.Hash, prev.Index, err)
 			}
 			delete(e.utxos, prev)
-			e.undo = append(e.undo, undoEntry{op: prev, script: script})
+			if e.recordUndo {
+				e.undo = append(e.undo, undoEntry{op: prev, script: script})
+			}
 
 			chg := change.Change{
 				Name:     cs.Name,
@@ -144,7 +155,9 @@ func (e *Extractor) ChangesForBlock(txs []*wire.MsgTx) ([]change.Change, error) 
 
 			op := wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)}
 			e.utxos[op] = txOut.PkScript
-			e.undo = append(e.undo, undoEntry{op: op, added: true})
+			if e.recordUndo {
+				e.undo = append(e.undo, undoEntry{op: op, added: true})
+			}
 
 			chg := change.Change{
 				Name:     cs.Name,
