@@ -112,13 +112,26 @@ func contentSlot(hash string, bits int) int {
 // to every slot's sha256; each write is atomic, so a crash never leaves a
 // half-written shard set behind a bound manifest.
 func WriteContentShards(dir string, events []chain.Event, height, trieHeight int64, tipHash string) (*ContentShardsManifest, error) {
-	return writeContentShardsFile(dir, contentRows(events), height, trieHeight, tipHash)
+	return WriteContentShardsRows(dir, ContentRowsFrom(events), height, trieHeight, tipHash)
 }
 
-// contentRows decodes each declaring event's value into pointer rows: one row
+// WriteContentShardsRows writes already-derived pointer rows into the sharded
+// content view in dir, binding them to height, trieHeight, and tipHash. Callers
+// pass rows sorted and deduplicated -- the shape ContentRowsFrom produces and
+// FoldContentRows maintains -- and the writer places slots from them as given,
+// so an unchanged rewrite commits identical bytes. The daemon folds each range's
+// new rows into its cached row set and calls this instead of re-deriving the
+// whole coverage at every checkpoint.
+func WriteContentShardsRows(dir string, rows []ContentPointer, height, trieHeight int64, tipHash string) (*ContentShardsManifest, error) {
+	return writeContentShardsFile(dir, rows, height, trieHeight, tipHash)
+}
+
+// ContentRowsFrom decodes each declaring event's value into pointer rows: one row
 // per content source the claim declares. Identical rows collapse -- a claim's
-// update repeating its original content must not double a pointer.
-func contentRows(events []chain.Event) []ContentPointer {
+// update repeating its original content must not double a pointer. The result is
+// sorted by hash, kind, name, and claim id with duplicates adjacent, the shape
+// FoldContentRows merges further sets into.
+func ContentRowsFrom(events []chain.Event) []ContentPointer {
 	var rows []ContentPointer
 	for _, ev := range events {
 		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
@@ -133,18 +146,7 @@ func contentRows(events []chain.Event) []ContentPointer {
 			rows = append(rows, ContentPointer{Kind: s.Kind, Hash: s.Hash, Name: ev.Name, ClaimID: ev.ClaimID})
 		}
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Hash != rows[j].Hash {
-			return rows[i].Hash < rows[j].Hash
-		}
-		if rows[i].Kind != rows[j].Kind {
-			return rows[i].Kind < rows[j].Kind
-		}
-		if rows[i].Name != rows[j].Name {
-			return rows[i].Name < rows[j].Name
-		}
-		return rows[i].ClaimID < rows[j].ClaimID
-	})
+	sort.Slice(rows, func(i, j int) bool { return lessContentPointer(rows[i], rows[j]) })
 	deduped := make([]ContentPointer, 0, len(rows))
 	for i, r := range rows {
 		if i > 0 && r == rows[i-1] {
@@ -153,6 +155,58 @@ func contentRows(events []chain.Event) []ContentPointer {
 		deduped = append(deduped, r)
 	}
 	return deduped
+}
+
+// lessContentPointer is the content view's row order: hash, then kind, name,
+// claim id. ContentRowsFrom and FoldContentRows both use it, so a fold of two
+// derived sets lands in exactly the order one derivation over their union would.
+func lessContentPointer(a, b ContentPointer) bool {
+	if a.Hash != b.Hash {
+		return a.Hash < b.Hash
+	}
+	if a.Kind != b.Kind {
+		return a.Kind < b.Kind
+	}
+	if a.Name != b.Name {
+		return a.Name < b.Name
+	}
+	return a.ClaimID < b.ClaimID
+}
+
+// FoldContentRows merges an added set of pointer rows into an existing one, both
+// already sorted and deduplicated in ContentRowsFrom order, returning the merged
+// set in that same order with duplicates collapsed across the boundary -- a claim
+// whose update lands in a later range than its original must not double its
+// pointer. Neither input is mutated; the result is a fresh slice. An empty add
+// returns base unchanged.
+func FoldContentRows(base, add []ContentPointer) []ContentPointer {
+	if len(add) == 0 {
+		return base
+	}
+	merged := make([]ContentPointer, 0, len(base)+len(add))
+	i, j := 0, 0
+	for i < len(base) || j < len(add) {
+		var next ContentPointer
+		switch {
+		case i >= len(base):
+			next = add[j]
+			j++
+		case j >= len(add):
+			next = base[i]
+			i++
+		case lessContentPointer(add[j], base[i]):
+			next = add[j]
+			j++
+		default:
+			next = base[i]
+			i++
+		}
+		if len(merged) > 0 && merged[len(merged)-1] == next {
+			continue
+		}
+		merged = append(merged, next)
+	}
+	return merged
 }
 
 // writeContentShardsFile distributes the pointer rows across the slot files and

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -143,6 +144,119 @@ func TestWriteContentShardsRoundTrip(t *testing.T) {
 // TestWriteContentShardsPrunesUnoccupied proves a slot whose last pointer row
 // left loses its file: the directory holds exactly one file per occupied slot
 // after a rewrite.
+// TestFoldContentRows pins the incremental derivation on literal rows: folding a
+// later set into an earlier one must land in exactly ContentRowsFrom order with
+// duplicates collapsed across the boundary. The "aa" row sits in both sets, the
+// case a boundary split creates when an update repeats its claim's content.
+func TestFoldContentRows(t *testing.T) {
+	row := func(kind, hash, name, claimID string) ContentPointer {
+		return ContentPointer{Kind: kind, Hash: hash, Name: name, ClaimID: claimID}
+	}
+	base := []ContentPointer{
+		row("sdhash", "aa", "alpha", "c1"),
+		row("hash", "bb", "beta", "c2"),
+		row("sdhash", "dd", "delta", "c4"),
+	}
+	add := []ContentPointer{
+		row("sdhash", "aa", "alpha", "c1"),
+		row("btinfohash", "cc", "gamma", "c3"),
+		row("sdhash", "ee", "epsilon", "c5"),
+	}
+	want := []ContentPointer{
+		row("sdhash", "aa", "alpha", "c1"),
+		row("hash", "bb", "beta", "c2"),
+		row("btinfohash", "cc", "gamma", "c3"),
+		row("sdhash", "dd", "delta", "c4"),
+		row("sdhash", "ee", "epsilon", "c5"),
+	}
+	if got := FoldContentRows(base, add); !reflect.DeepEqual(got, want) {
+		t.Errorf("FoldContentRows = %+v, want %+v", got, want)
+	}
+	// An empty add leaves the base untouched.
+	if got := FoldContentRows(base, nil); !reflect.DeepEqual(got, base) {
+		t.Errorf("FoldContentRows(base, nil) = %+v, want base %+v", got, base)
+	}
+}
+
+// TestContentRowsFoldMatchesWholeDerivation decodes the same events as one set
+// and as two halves folded together: the fold must produce exactly the rows one
+// derivation over the union produces, including a duplicate pair split across
+// the halves -- the shape a range boundary creates in the daemon.
+func TestContentRowsFoldMatchesWholeDerivation(t *testing.T) {
+	hashA, hashB := fakeHash("aa"), fakeHash("bb")
+	first := []chain.Event{
+		{Height: 1, Op: opClaimName, Name: "alpha", ClaimID: "c1", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
+		{Height: 2, Op: opClaimName, Name: "beta", ClaimID: "c2", Value: jsonValue(`{"lbry_sd_hash": "` + hashB + `"}`)},
+	}
+	second := []chain.Event{
+		// The update repeats alpha's content across the boundary: folded sets must
+		// collapse it exactly as one derivation would.
+		{Height: 3, Op: opUpdateClaim, Name: "alpha", ClaimID: "c1", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
+	}
+	whole := ContentRowsFrom(append(append([]chain.Event{}, first...), second...))
+	folded := FoldContentRows(ContentRowsFrom(first), ContentRowsFrom(second))
+	if !reflect.DeepEqual(folded, whole) {
+		t.Errorf("folded rows = %+v, want whole-derivation rows %+v", folded, whole)
+	}
+}
+
+// TestWriteContentShardsRowsMatchesEventsPath pins that the rows entry point and
+// the events entry point commit identical bytes for the same underlying data:
+// the daemon's incremental path must not drift from the cold derivation. The
+// event set keeps the whitelist, dedup, malformed-skip, and empty-value cases.
+func TestWriteContentShardsRowsMatchesEventsPath(t *testing.T) {
+	hashA, hashB, hashC := fakeHash("aa"), fakeHash("bb"), fakeHash("cc")
+	events := []chain.Event{
+		{Height: 1, Op: opClaimName, Name: "alpha", ClaimID: "c1", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
+		{Height: 2, Op: opUpdateClaim, Name: "alpha", ClaimID: "c1", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
+		{Height: 3, Op: opClaimName, Name: "beta", ClaimID: "c2", Value: jsonValue(`{"lbry_sd_hash": "` + hashB + `", "hash": "` + hashC + `"}`)},
+		{Height: 4, Op: "support_claim", Name: "beta", ClaimID: "c2", Value: jsonValue(`{"lbry_sd_hash": "` + fakeHash("dd") + `"}`)},
+		{Height: 5, Op: opClaimName, Name: "gamma", ClaimID: "c3", Value: []byte(`{"ver":`)},
+		{Height: 6, Op: opClaimName, Name: "delta", ClaimID: "c4"},
+	}
+
+	dirA := filepath.Join(t.TempDir(), "trie-a")
+	dirB := filepath.Join(t.TempDir(), "trie-b")
+	if _, err := WriteContentShards(dirA, events, 10, 3, "tip-a"); err != nil {
+		t.Fatalf("WriteContentShards: %v", err)
+	}
+	if _, err := WriteContentShardsRows(dirB, ContentRowsFrom(events), 10, 3, "tip-a"); err != nil {
+		t.Fatalf("WriteContentShardsRows: %v", err)
+	}
+
+	shardBytes := func(dir string) map[string][]byte {
+		t.Helper()
+		out := make(map[string][]byte)
+		entries, err := os.ReadDir(ContentShardsDir(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			b, err := os.ReadFile(filepath.Join(ContentShardsDir(dir), e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[e.Name()] = b
+		}
+		return out
+	}
+	a, b := shardBytes(dirA), shardBytes(dirB)
+	if !reflect.DeepEqual(a, b) {
+		t.Errorf("shard files differ: %d vs %d entries", len(a), len(b))
+	}
+	ma, err := os.ReadFile(ContentShardsManifestPath(dirA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb, err := os.ReadFile(ContentShardsManifestPath(dirB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ma, mb) {
+		t.Errorf("manifests differ:\n%s\n%s", ma, mb)
+	}
+}
+
 func TestWriteContentShardsPrunesUnoccupied(t *testing.T) {
 	keep := fakeHash("aa")
 	var drop string

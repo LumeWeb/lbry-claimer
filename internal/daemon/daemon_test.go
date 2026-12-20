@@ -1373,6 +1373,104 @@ const (
 // when the shard manifest is deleted. The rebuild also proves seed() refills
 // raw values from each range's values.bin -- event rows do not carry them, so
 // without the refill the rebuilt shards would be empty.
+// TestRunContentShardsStepBoundaryEquivalence runs the same fixture at two range
+// depths -- a single range and several -- and compares the content shard bytes
+// each run commits. Folding a range's rows into the cached set must land on
+// exactly what a cold derivation over the whole coverage lands on, wherever the
+// range boundaries fall; if the fold dropped or doubled a row at a boundary the
+// two sets differ.
+func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
+	lv, err := logging.New(logging.Config{Level: "error", Format: "json", Output: "stdout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	shardsAt := func(depth int64) (string, trie.ContentShardsManifest) {
+		t.Helper()
+		cfg := fixtureConfig(t)
+		cfg.Source.Dir = spendsDir
+		cfg.Scan.Start = spendsFrom
+		cfg.Scan.Depth = depth
+		src, err := Source(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+		md, err := os.ReadFile(trie.ContentShardsManifestPath(trie.Dir(cfg.Scan.DataDir)))
+		if err != nil {
+			t.Fatalf("read content shards manifest: %v", err)
+		}
+		var m trie.ContentShardsManifest
+		if err := json.Unmarshal(md, &m); err != nil {
+			t.Fatalf("decode content shards manifest: %v", err)
+		}
+		return cfg.Scan.DataDir, m
+	}
+
+	singleDir, singleM := shardsAt(spendsTip - spendsFrom + 1) // one range: cold derivation
+	foldedDir, foldedM := shardsAt(2)                          // several ranges: per-range fold
+	if singleM.Count != contentRows || foldedM.Count != contentRows {
+		t.Fatalf("content manifest counts = %d and %d, want %d", singleM.Count, foldedM.Count, contentRows)
+	}
+	if !reflect.DeepEqual(singleM, foldedM) {
+		t.Errorf("manifests differ across step boundaries:\n%+v\n%+v", singleM, foldedM)
+	}
+
+	shardBytes := func(dir string) map[string][]byte {
+		t.Helper()
+		out := make(map[string][]byte)
+		entries, err := os.ReadDir(trie.ContentShardsDir(trie.Dir(dir)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			b, err := os.ReadFile(filepath.Join(trie.ContentShardsDir(trie.Dir(dir)), e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[e.Name()] = b
+		}
+		return out
+	}
+	single, folded := shardBytes(singleDir), shardBytes(foldedDir)
+	if !reflect.DeepEqual(single, folded) {
+		t.Errorf("content shard files differ across step boundaries: %d vs %d entries", len(single), len(folded))
+	}
+
+	// Both runs resolve the fixture's pointers from their own shard set.
+	wantClaim := trie.ContentPointer{Kind: "sdhash", Hash: contentFixtureHash, Name: spendsName, ClaimID: spendsClaimID}
+	wantUpdate := trie.ContentPointer{Kind: "sdhash", Hash: contentUpdateHash, Name: spendsName, ClaimID: spendsClaimID}
+	for _, dir := range []string{singleDir, foldedDir} {
+		if got, err := trie.LookupContent(trie.Dir(dir), contentFixtureHash); err != nil || len(got) != 1 || got[0] != wantClaim {
+			t.Errorf("LookupContent(claim hash) in %s = (%+v, %v), want [%+v]", dir, got, err, wantClaim)
+		}
+		if got, err := trie.LookupContent(trie.Dir(dir), contentUpdateHash); err != nil || len(got) != 1 || got[0] != wantUpdate {
+			t.Errorf("LookupContent(update hash) in %s = (%+v, %v), want [%+v]", dir, got, err, wantUpdate)
+		}
+	}
+}
+
 func TestRunWritesContentShards(t *testing.T) {
 	cfg := fixtureConfig(t)
 	cfg.Source.Dir = spendsDir
