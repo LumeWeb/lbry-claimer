@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -1055,6 +1057,148 @@ func TestRunWritesEntityView(t *testing.T) {
 	}
 	if !trie.EntitiesBound(trieDir, last.To, int64(spendsTip-spendsFrom+1), last.Manifest.TipHash) {
 		t.Fatal("rebuilt entities file is not bound to the checkpoint")
+	}
+}
+
+// TestRunWritesWinnerShards pins that a run to the fixture tip writes the
+// sharded winner view in the trie directory: every winner is reachable through
+// LookupWinner, the manifest binds to the last checkpoint, and occupied slots
+// are exactly the ones the winner names hash to. It also proves the rebuild
+// path: a deleted shard manifest is rebuilt from the loaded winner map at the
+// next start instead of failing or exporting nothing.
+func TestRunWritesWinnerShards(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	// First run: scan the window; shard files and the manifest land in the trie
+	// directory.
+	runToTip(New(cfg, lv.Logger, src))
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := ranges[len(ranges)-1]
+	trieDir := trie.Dir(cfg.Scan.DataDir)
+
+	md, err := os.ReadFile(trie.WinnersShardsManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read winners shards manifest: %v", err)
+	}
+	var m trie.WinnersShardsManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		t.Fatalf("decode winners shards manifest: %v", err)
+	}
+	// The manifest binds to the last checkpoint and counts what the winner file
+	// actually holds; counts are self-consistent, never hardcoded.
+	if m.Format != trie.WinnersShardsFormat || m.Height != last.To || m.TipHash != last.Manifest.TipHash {
+		t.Fatalf("winners shards manifest = %+v, want format %s height %d tip %s",
+			m, trie.WinnersShardsFormat, last.To, last.Manifest.TipHash)
+	}
+	if m.TrieHeight != int64(spendsTip-spendsFrom+1) {
+		t.Fatalf("winners shards manifest trie height = %d, want %d", m.TrieHeight, spendsTip-spendsFrom+1)
+	}
+	winners, _, err := trie.LoadWinners(trieDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Count != len(winners) {
+		t.Fatalf("shards manifest count = %d, winner file holds %d", m.Count, len(winners))
+	}
+	if m.Bits <= 0 || m.Bits > 16 {
+		t.Fatalf("shards manifest bits = %d, outside sane range", m.Bits)
+	}
+
+	// Every winner is reachable through its hashed slot.
+	for name, wantWinner := range winners {
+		got, ok, err := trie.LookupWinner(trieDir, name)
+		if err != nil || !ok || got != wantWinner {
+			t.Errorf("LookupWinner(%q) = (%+v, %v, %v), want %+v", name, got, ok, err, wantWinner)
+		}
+	}
+
+	// Slot files exist exactly where the manifest lists them, and each hashes to
+	// its entry.
+	listed := make(map[int]bool, len(m.Slots))
+	for _, s := range m.Slots {
+		listed[s.Slot] = true
+		data, err := os.ReadFile(filepath.Join(trie.WinnersShardsDir(trieDir), s.File))
+		if err != nil {
+			t.Fatalf("read shard %s: %v", s.File, err)
+		}
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != s.SHA256 {
+			t.Errorf("shard %s hashes to %s, manifest says %s", s.File, got, s.SHA256)
+		}
+	}
+	for slot := 0; slot < 1<<uint(m.Bits); slot++ {
+		_, err := os.Stat(filepath.Join(trie.WinnersShardsDir(trieDir), fmt.Sprintf("%04d.jsonl", slot)))
+		if listed[slot] && err != nil {
+			t.Errorf("listed slot %d has no file", slot)
+		}
+		if !listed[slot] && err == nil {
+			t.Errorf("unlisted slot %d has a file", slot)
+		}
+	}
+
+	// Delete the manifest and restart: the daemon must rebuild the shards from
+	// the loaded winner map rather than fail or export nothing. The winner file
+	// is left intact, so this also proves shard reconcile runs on a loaded
+	// winner map.
+	if err := os.Remove(trie.WinnersShardsManifestPath(trieDir)); err != nil {
+		t.Fatal(err)
+	}
+	src2, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src2))
+
+	if !trie.WinnersShardsBound(trieDir, last.To, int64(spendsTip-spendsFrom+1), last.Manifest.TipHash) {
+		t.Fatal("rebuilt winners shards are not bound to the checkpoint")
+	}
+	got, ok, err := trie.LookupWinner(trieDir, spendsName)
+	if err != nil || !ok {
+		t.Fatalf("LookupWinner(%q) after rebuild = (%v, %v), want found", spendsName, ok, err)
+	}
+	if got != winners[spendsName] {
+		t.Errorf("rebuilt lookup for %q = %+v, want %+v", spendsName, got, winners[spendsName])
 	}
 }
 

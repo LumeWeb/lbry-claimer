@@ -123,6 +123,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.reconcileWinners(ranges); err != nil {
 		return err
 	}
+	if err := r.reconcileWinnersShards(ranges); err != nil {
+		return err
+	}
 	if err := r.reconcileEntities(ranges); err != nil {
 		return err
 	}
@@ -312,6 +315,12 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	}
 	if _, err := r.writeWinners(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write winners: %w", errTrieCommit, err)
+	}
+	// The reader-facing shard projection derives from the same winner map this
+	// range just refreshed and follows the same window; a failure here is fatal
+	// like the rest of the commit window.
+	if _, err := r.writeWinnersShards(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write winners shards: %w", errTrieCommit, err)
 	}
 	// The entity view follows the same window and uses the winner map this
 	// range just refreshed; a failure here is fatal like the rest of it.
@@ -586,6 +595,40 @@ func (r *Runner) writeWinners(height int64, tipHash string) (*trie.WinnersManife
 		return nil, fmt.Errorf("write winners: %w", err)
 	}
 	r.log.Info("winners written", zap.Int("names", m.Count), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// reconcileWinnersShards makes the sharded winner view match the trie state on
+// disk before the loop starts. When the shard manifest is bound to the current
+// checkpoint it is left as-is; when it is missing or stale the shards are
+// rewritten from the winner map reconcileWinners just loaded or rebuilt, so an
+// idle daemon still exports them. A cold start has neither state nor coverage
+// to reconcile against; its first range write produces the shards.
+func (r *Runner) reconcileWinnersShards(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	if trie.WinnersShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("winners shards state unusable; rebuilding from verified coverage")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeWinnersShards(last.To, last.Manifest.TipHash)
+	return err
+}
+
+// writeWinnersShards rewrites the sharded winner view bound to the current
+// checkpoint state. Callers sit at a durability boundary: after a range's
+// checkpoint is saved, or after a reconcile rebuilt the shards from the winner
+// map.
+func (r *Runner) writeWinnersShards(height int64, tipHash string) (*trie.WinnersShardsManifest, error) {
+	m, err := trie.WriteWinnersShards(trie.Dir(r.cfg.Scan.DataDir), r.winners, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write winners shards: %w", err)
+	}
+	r.log.Info("winner shards written", zap.Int("names", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
 	return m, nil
 }
 
