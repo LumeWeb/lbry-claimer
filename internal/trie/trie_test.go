@@ -238,3 +238,56 @@ func TestChangesForBlockSkipsMalformedClaimScript(t *testing.T) {
 		t.Fatalf("utxos = %d, want 0", ext.UTXOCount())
 	}
 }
+
+// TestExtractorUndoModes pins the contract the daemon relies on: a recording
+// extractor restores spent outputs on rollback (the scan retry path depends on
+// it), and the rebuild extractor does not record at all (a full-chain replay
+// must not accumulate undo entries). openTrie swaps between them after a
+// rebuild; this test is what makes the swap safe to reason about.
+func TestExtractorUndoModes(t *testing.T) {
+	// Harvest a real claim outpoint and script from the fixture: the spend
+	// path only accepts scripts that parsed when they were stored, so a
+	// hand-built script would violate the extractor's own invariant.
+	src := fixtureSource(t)
+	ctx := context.Background()
+	scratch := NewExtractor()
+	feed(t, scratch, src, ctx, fixtureFrom)
+	utxos := scratch.ExportUTXOs()
+	if len(utxos) == 0 {
+		t.Fatal("fixture create block registered no claim outputs")
+	}
+	var op wire.OutPoint
+	var script []byte
+	for o, s := range utxos {
+		op, script = o, s
+		break
+	}
+
+	tx := &wire.MsgTx{
+		TxIn:  []*wire.TxIn{{PreviousOutPoint: op}},
+		TxOut: []*wire.TxOut{{Value: 1, PkScript: []byte{txscript.OP_RETURN}}},
+	}
+
+	for _, tc := range []struct {
+		name         string
+		ext          *Extractor
+		wantRestored int
+	}{
+		{"recording", NewExtractor(), 1},
+		{"rebuild", ForRebuild(), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.ext.LoadUTXOs(map[wire.OutPoint][]byte{op: script})
+			if _, err := tc.ext.ChangesForBlock([]*wire.MsgTx{tx}); err != nil {
+				t.Fatalf("ChangesForBlock: %v", err)
+			}
+			if tc.ext.UTXOCount() != 0 {
+				t.Fatalf("utxos after spend = %d, want 0", tc.ext.UTXOCount())
+			}
+			tc.ext.Rollback()
+			if got := tc.ext.UTXOCount(); got != tc.wantRestored {
+				t.Fatalf("utxos after rollback = %d, want %d", got, tc.wantRestored)
+			}
+		})
+	}
+}

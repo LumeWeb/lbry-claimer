@@ -445,7 +445,12 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 	}); err != nil {
 		return fmt.Errorf("save rebuilt checkpoint: %w", err)
 	}
-	r.ext = ext
+	// The rebuild extractor suppressed undo records to bound memory during
+	// replay. Scanning needs them: a failed range rolls back so the retry starts
+	// from the state the attempt began with. Swap in a recording extractor
+	// holding the same unspent set.
+	r.ext = trie.NewExtractor()
+	r.ext.LoadUTXOs(ext.ExportUTXOs())
 	r.log.Info("claimtrie rebuilt",
 		zap.Int64("from", ranges[0].From),
 		zap.Int64("to", last),
