@@ -182,6 +182,11 @@ func writeFileAtomic(path string, data []byte, tempPattern string) error {
 			_ = os.Remove(tmp)
 		}
 	}()
+	// Exported artifacts are world-readable, matching scan's and index's
+	// writers; os.CreateTemp defaults to 0600.
+	if err := f.Chmod(0o644); err != nil {
+		return err
+	}
 	if _, err := f.Write(data); err != nil {
 		return err
 	}

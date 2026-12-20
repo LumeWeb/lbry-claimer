@@ -329,6 +329,17 @@ func TestWriteWinnersRoundTrip(t *testing.T) {
 		t.Fatalf("manifest = %+v", *m)
 	}
 
+	// Exported files are world-readable, matching scan's and index's writers.
+	for _, p := range []string{WinnersPath(dir), WinnersManifestPath(dir)} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o644 {
+			t.Errorf("%s mode = %v, want 0644", p, fi.Mode().Perm())
+		}
+	}
+
 	got, gm, err := LoadWinners(dir)
 	if err != nil {
 		t.Fatalf("LoadWinners: %v", err)
