@@ -115,5 +115,3 @@ demands it, and say which.
   is O(ranges) per start. An append-only verified-range index would fix it.
 - **Proof storage.** Roughly 1.6 KB per event transaction does not scale to the
   whole chain.
-- **The `LBRY_SCAN_` environment prefix** still names the old program. Renaming
-  it is a surface change and needs approval.

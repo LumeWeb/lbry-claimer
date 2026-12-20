@@ -40,7 +40,7 @@ func TestConfigPrecedence(t *testing.T) {
 	}
 
 	// Environment overrides the YAML file.
-	env := []string{"LBRY_SCAN_SOURCE__BASE_URL=https://env.example", "LBRY_SCAN_SCAN__DEPTH=3"}
+	env := []string{"LBRY_CLAIMER_SOURCE__BASE_URL=https://env.example", "LBRY_CLAIMER_SCAN__DEPTH=3"}
 	cfg, err = config.Load(config.LoadOptions{File: path, Environ: func() []string { return env }})
 	if err != nil {
 		t.Fatal(err)

@@ -56,9 +56,9 @@ Unknown keys are rejected.
 | `scan.verify` | true | re-read and check each range the daemon writes |
 | `scan.floor` | unset | height this run started from, checked by `verify-chain --floor` |
 
-Environment overrides use the `LBRY_SCAN_` prefix, with `__` for nesting:
+Environment overrides use the `LBRY_CLAIMER_` prefix, with `__` for nesting:
 
-    LBRY_SCAN_LOGGING__LEVEL=debug LBRY_SCAN_SCAN__DEPTH=500 ./lbry-claimer
+    LBRY_CLAIMER_LOGGING__LEVEL=debug LBRY_CLAIMER_SCAN__DEPTH=500 ./lbry-claimer
 
 ## What a range holds
 

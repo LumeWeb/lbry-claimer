@@ -183,9 +183,9 @@ func newApp(stdout, stderr io.Writer) *cli.Command {
 			"which is the difference between contiguous and complete.\n\n" +
 			"With no subcommand, lbry-claimer runs the daemon, which follows the source\n" +
 			"tip and writes a range as blocks arrive.\n\n" +
-			"Configuration is an optional YAML file, then LBRY_SCAN_* environment\n" +
+			"Configuration is an optional YAML file, then LBRY_CLAIMER_* environment\n" +
 			"variables. Double underscores nest a key, so\n" +
-			"LBRY_SCAN_LOGGING__LEVEL=debug sets logging.level.",
+			"LBRY_CLAIMER_LOGGING__LEVEL=debug sets logging.level.",
 		Commands: []*cli.Command{
 			daemonCommand(),
 			scanCommand(),
