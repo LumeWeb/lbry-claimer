@@ -1,6 +1,7 @@
 package trie
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -103,13 +105,6 @@ func TestWriteTokenShardsRoundTrip(t *testing.T) {
 		t.Errorf("manifest count = %d, want 7", m.Count)
 	}
 
-	// Slots ascend in the manifest and every expected row resolves through the
-	// production slot function, not a hardcoded name.
-	for i := 1; i < len(m.Slots); i++ {
-		if m.Slots[i].Slot <= m.Slots[i-1].Slot {
-			t.Errorf("slots not ascending: %d after %d", m.Slots[i].Slot, m.Slots[i-1].Slot)
-		}
-	}
 	want := []TokenPointer{
 		{Token: "golang", Name: "alpha", ClaimID: "c1", Height: 2},
 		{Token: "hello", Name: "alpha", ClaimID: "c1", Height: 2},
@@ -127,50 +122,63 @@ func TestWriteTokenShardsRoundTrip(t *testing.T) {
 		if got[0] != w {
 			t.Errorf("LookupToken(%q)[0] = %+v, want %+v (fold keeps the newest height)", w.Token, got[0], w)
 		}
-		slot := tokenSlot(w.Token, tokenShardBits)
-		var entry *TokenShard
-		for i := range m.Slots {
-			if m.Slots[i].Slot == slot {
-				entry = &m.Slots[i]
-				break
-			}
-		}
-		if entry == nil {
-			t.Errorf("token %q resolves to slot %d, which the manifest does not list", w.Token, slot)
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(TokenShardsDir(dir), entry.File))
+		file := tokenShardFileName(tokenSlot(w.Token, tokenShardBits))
+		data, err := os.ReadFile(filepath.Join(TokenShardsDir(dir), file))
 		if err != nil {
-			t.Fatalf("slot file %s missing: %v", entry.File, err)
+			t.Fatalf("slot file %s missing: %v", file, err)
 		}
 		if !strings.Contains(string(data), w.Name) || !strings.Contains(string(data), w.ClaimID) {
-			t.Errorf("slot file %s does not contain the %q row for %s/%s", entry.File, w.Token, w.Name, w.ClaimID)
+			t.Errorf("slot file %s does not contain the %q row for %s/%s", file, w.Token, w.Name, w.ClaimID)
 		}
 	}
 
-	// Rows inside every slot file are in canonical order.
-	for _, s := range m.Slots {
-		data, err := os.ReadFile(filepath.Join(TokenShardsDir(dir), s.File))
+	// The manifest records the occupied slot count and carries no per-slot index;
+	// every expected token resolves through the production slot function to a
+	// file whose header describes exactly the body that follows it, rows in
+	// canonical order.
+	slotSet := map[int]bool{}
+	for _, w := range want {
+		slotSet[tokenSlot(w.Token, tokenShardBits)] = true
+	}
+	if m.Slots != len(slotSet) {
+		t.Errorf("manifest slots = %d, want %d", m.Slots, len(slotSet))
+	}
+	occupied := make([]int, 0, len(slotSet))
+	for slot := range slotSet {
+		occupied = append(occupied, slot)
+	}
+	sort.Ints(occupied)
+	for _, slot := range occupied {
+		file := tokenShardFileName(slot)
+		data, err := os.ReadFile(filepath.Join(TokenShardsDir(dir), file))
 		if err != nil {
 			t.Fatal(err)
 		}
+		split := bytes.IndexByte(data, '\n')
+		if split < 0 {
+			t.Fatalf("slot file %s has no header line", file)
+		}
+		var header tokenShardHeader
+		if err := json.Unmarshal(data[:split], &header); err != nil {
+			t.Fatalf("slot %s header decode: %v", file, err)
+		}
 		var rows []TokenPointer
-		dec := json.NewDecoder(strings.NewReader(string(data)))
+		dec := json.NewDecoder(bytes.NewReader(data[split+1:]))
 		for dec.More() {
 			var p TokenPointer
 			if err := dec.Decode(&p); err != nil {
-				t.Fatalf("slot %s row decode: %v", s.File, err)
+				t.Fatalf("slot %s row decode: %v", file, err)
 			}
 			rows = append(rows, p)
 		}
-		if len(rows) != s.Count {
-			t.Errorf("slot %s holds %d rows, manifest says %d", s.File, len(rows), s.Count)
+		if len(rows) != header.Count {
+			t.Errorf("slot %s holds %d rows, header says %d", file, len(rows), header.Count)
 		}
 		for i := 1; i < len(rows); i++ {
 			if rows[i-1] == rows[i] {
-				t.Errorf("slot %s has duplicate rows", s.File)
+				t.Errorf("slot %s has duplicate rows", file)
 			} else if !lessTokenPointer(rows[i-1], rows[i]) {
-				t.Errorf("slot %s rows out of order: %+v before %+v", s.File, rows[i-1], rows[i])
+				t.Errorf("slot %s rows out of order: %+v before %+v", file, rows[i-1], rows[i])
 			}
 		}
 	}
@@ -266,8 +274,7 @@ func TestTokenShardSetAddAcrossSplitsMatchesOneShot(t *testing.T) {
 }
 
 // TestTokenShardSetGrownSlotRecommits pins that a slot gaining a row for a
-// second claim under the same token is re-committed instead of reusing the
-// previous entry.
+// second claim under the same token is rewritten instead of kept as-is.
 func TestTokenShardSetGrownSlotRecommits(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "trie-seq")
 	set := NewTokenShardSet()
@@ -445,6 +452,15 @@ func TestLookupToken(t *testing.T) {
 	}
 	if _, err := LookupToken(dir, "reader"); err == nil || !strings.Contains(err.Error(), "hashes to") {
 		t.Errorf("tampered slot: err = %v, want hash mismatch", err)
+	}
+
+	// A slot file that is not on disk reads as no pointers rather than an error;
+	// the daemon rebuilds an inconsistent view from verified coverage.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LookupToken(dir, "reader"); err != nil || len(got) != 0 {
+		t.Errorf("LookupToken(missing slot file) = (%+v, %v), want no pointers", got, err)
 	}
 
 	// A manifest whose layout disagrees with the writer's must fail loudly;

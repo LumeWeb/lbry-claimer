@@ -834,6 +834,6 @@ func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.TokenShar
 	if err != nil {
 		return nil, fmt.Errorf("write token shards: %w", err)
 	}
-	r.log.Info("token shards written", zap.Int("rows", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
+	r.log.Info("token shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
