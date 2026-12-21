@@ -1264,7 +1264,7 @@ func TestRunWritesEntityShards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read entity shards manifest: %v", err)
 	}
-	var m trie.EntityShardsManifest
+	var m trie.ShardManifest
 	if err := json.Unmarshal(md, &m); err != nil {
 		t.Fatalf("decode entity shards manifest: %v", err)
 	}
@@ -1304,33 +1304,23 @@ func TestRunWritesEntityShards(t *testing.T) {
 		}
 	}
 
-	// Slot files exist exactly where the manifest lists them and each hashes to
-	// its entry. The directory is walked instead of slot names guessed, so the
-	// test never hardcodes the writer's file naming; dot-prefixed entries are
-	// transient writer temps, not shards.
-	listed := make(map[string]bool, len(m.Slots))
-	for _, s := range m.Slots {
-		listed[s.File] = true
-		data, err := os.ReadFile(filepath.Join(trie.EntityShardsDir(trieDir), s.File))
-		if err != nil {
-			t.Fatalf("read shard %s: %v", s.File, err)
-		}
-		sum := sha256.Sum256(data)
-		if got := hex.EncodeToString(sum[:]); got != s.SHA256 {
-			t.Errorf("shard %s hashes to %s, manifest says %s", s.File, got, s.SHA256)
-		}
-	}
+	// One shard file per occupied slot: the slim manifest carries no per-slot
+	// list, so occupancy is read from the directory and must match the count.
+	// Dot-prefixed entries are transient writer temps, not shards. The lookup
+	// loop above already verified every slot file against its own header.
 	entries, err := os.ReadDir(trie.EntityShardsDir(trieDir))
 	if err != nil {
 		t.Fatal(err)
 	}
+	shardCount := 0
 	for _, e := range entries {
 		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		if !listed[e.Name()] {
-			t.Errorf("unlisted file %s survives in the shards directory", e.Name())
-		}
+		shardCount++
+	}
+	if shardCount != m.Slots {
+		t.Errorf("entity shard files = %d, manifest slots = %d", shardCount, m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from

@@ -744,12 +744,12 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 // writeEntityShards rewrites the sharded entity view bound to the current
 // checkpoint state. Callers sit at a durability boundary: after a range's
 // checkpoint is saved, or after a reconcile rebuilt the shards from coverage.
-func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.EntityShardsManifest, error) {
+func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.ShardManifest, error) {
 	m, err := trie.WriteEntityShards(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write entity shards: %w", err)
 	}
-	r.log.Info("entity shards written", zap.Int("names", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
+	r.log.Info("entity shards written", zap.Int("names", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
 
@@ -757,12 +757,12 @@ func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.EntitySh
 // and its shard projection together, bound to the same checkpoint state. The
 // commit window uses this; the reconcile paths write the views separately
 // because they run once at start.
-func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesManifest, *trie.EntityShardsManifest, error) {
+func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesManifest, *trie.ShardManifest, error) {
 	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("write entity views: %w", err)
 	}
-	r.log.Info("entity views written", zap.Int("names", em.NameCount), zap.Int("claims", em.ClaimCount), zap.Int("slots", len(sm.Slots)), zap.Int64("height", em.Height))
+	r.log.Info("entity views written", zap.Int("names", em.NameCount), zap.Int("claims", em.ClaimCount), zap.Int("slots", sm.Slots), zap.Int64("height", em.Height))
 	return em, sm, nil
 }
 
