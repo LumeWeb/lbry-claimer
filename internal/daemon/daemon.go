@@ -61,6 +61,10 @@ type Runner struct {
 	// layout is position-global, so a checkpoint commits the directory bound to its
 	// state, skipping chunk files whose bytes are unchanged.
 	nameShards *trie.NameShardSet
+	// uriShards accumulates the uri pointer rows over every verified event: startup
+	// seeds it from the coverage and each range adds only that range's rows. The url
+	// is opaque -- stored exactly as decoded, matched exactly on lookup.
+	uriShards *trie.UriShardSet
 	// ct is the claim trie committed to after each range; ext tracks the
 	// unspent claim outputs its extractor needs across restarts. Both are set
 	// by openTrie before the scan loop starts.
@@ -159,6 +163,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	// name in the claim itself, so every era contributes rows.
 	r.nameShards = trie.NewNameShardSet()
 	r.nameShards.Add(trie.NameRowsFrom(r.events))
+	// The uri view indexes claims that carry a source url, so it seeds from the
+	// same verified events: its row set starts from the whole coverage here and every
+	// later step adds only its own range's rows.
+	r.uriShards = trie.NewUriShardSet()
+	r.uriShards.Add(trie.URIRowsFrom(r.events))
 	// Register the close before openTrie: a failure inside openTrie can leave
 	// an opened claim trie behind, and without the defer its repositories stay
 	// held.
@@ -192,6 +201,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	if err := r.reconcileNameShards(ranges); err != nil {
+		return err
+	}
+	if err := r.reconcileURIShards(ranges); err != nil {
 		return err
 	}
 	r.log.Info("daemon started",
@@ -446,6 +458,13 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	r.nameShards.Add(trie.NameRowsFrom(res.Events))
 	if _, err := r.writeNameShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write name shards: %w", errTrieCommit, err)
+	}
+	// The uri view lets readers resolve a source url straight to the claim that
+	// carries it. This range's rows join the cached slot set here; a failure is fatal
+	// like the rest of the commit window.
+	r.uriShards.Add(trie.URIRowsFrom(res.Events))
+	if _, err := r.writeURIShards(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write uri shards: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -968,5 +987,36 @@ func (r *Runner) writeNameShards(height int64, tipHash string) (*trie.NameShards
 		return nil, fmt.Errorf("write name shards: %w", err)
 	}
 	r.log.Info("name shards written", zap.Int("rows", m.Count), zap.Int("chunks", m.Chunks), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// reconcileURIShards commits the seeded uri view when the on-disk state is missing or
+// bound to a different checkpoint, mirroring the other views: the rebuild derives from
+// the verified coverage already accumulated in r.events.
+func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	if trie.UriShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("uri view state unusable; rebuilding from verified coverage")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeURIShards(last.To, last.Manifest.TipHash)
+	return err
+}
+
+// writeURIShards commits the cached uri slot set bound to the given checkpoint state.
+// Callers sit at a durability boundary: after a range's rows have joined the set and its
+// checkpoint saved, or after a reconcile committed the seeded coverage. Only the slots
+// the set marks dirty are re-committed; the rest keep the files already on disk.
+func (r *Runner) writeURIShards(height int64, tipHash string) (*trie.ShardManifest, error) {
+	m, err := r.uriShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write uri shards: %w", err)
+	}
+	r.log.Info("uri shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }

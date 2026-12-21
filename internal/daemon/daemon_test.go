@@ -1907,3 +1907,92 @@ func TestRunReSeedsAfterFailedRange(t *testing.T) {
 		t.Fatalf("retried range has no spend of the pre-range creation (%s)", createTxID)
 	}
 }
+
+// TestRunWritesUriShards pins the uri view's place in the commit window: every run
+// commits its manifest bound to the checkpoint, an empty set leaves no slot files,
+// and a deleted manifest is rebuilt at startup from verified coverage. The fixtures
+// carry no source urls -- measured across every era sampled -- so rows stay zero;
+// row flow through these same call sites is pinned in internal/trie.
+func TestRunWritesUriShards(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	runToTip(New(cfg, lv.Logger, src))
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := ranges[len(ranges)-1]
+	trieDir := trie.Dir(cfg.Scan.DataDir)
+
+	readManifest := func() trie.ShardManifest {
+		md, err := os.ReadFile(trie.UriShardsManifestPath(trieDir))
+		if err != nil {
+			t.Fatalf("read uri shards manifest: %v", err)
+		}
+		var m trie.ShardManifest
+		if err := json.Unmarshal(md, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	m := readManifest()
+	if m.Format != trie.UriShardsFormat || m.Height != last.To || m.TipHash != last.Manifest.TipHash {
+		t.Errorf("manifest = %+v, want format %s height %d tip %s", m, trie.UriShardsFormat, last.To, last.Manifest.TipHash)
+	}
+	if m.Count != 0 || m.Slots != 0 {
+		t.Errorf("manifest count = %d slots = %d, want zero: fixtures carry no source urls", m.Count, m.Slots)
+	}
+	if entries, err := os.ReadDir(trie.UriShardsDir(trieDir)); err == nil && len(entries) != 0 {
+		t.Errorf("uri shards dir holds %d files for an empty set, want none", len(entries))
+	}
+
+	// Delete the manifest and run again: startup reconcile rebuilds it bound to the
+	// same checkpoint instead of failing or leaving the view stale.
+	if err := os.Remove(trie.UriShardsManifestPath(trieDir)); err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src))
+	m2 := readManifest()
+	if m2.Format != trie.UriShardsFormat || m2.Height != last.To || m2.TipHash != last.Manifest.TipHash || m2.Count != 0 {
+		t.Errorf("rebuilt manifest = %+v, want the same binding and zero rows", m2)
+	}
+}
