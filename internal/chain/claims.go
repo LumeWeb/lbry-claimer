@@ -16,19 +16,20 @@ import (
 // Event is one claim-related output. It is deliberately small: the archive
 // store is derived data, and the raw value is re-fetched only when needed.
 type Event struct {
-	Height      int64  `json:"height"`
-	TxID        string `json:"txid"`
-	Vout        uint32 `json:"vout"`
-	Op          string `json:"op"`
-	Name        string `json:"name"`
-	ClaimID     string `json:"claim_id"` // display order (reversed internal bytes)
-	ValueLen    int    `json:"value_len"`
-	ValueSHA256 string `json:"value_sha256"`
-	Amount      int64  `json:"amount"`
-	Resolved    bool   `json:"resolved,omitempty"`   // spend rows only; false when the outpoint was unknown
-	SpendTxID   string `json:"spend_txid,omitempty"` // spender transaction for spend rows
-	SpendVin    uint32 `json:"spend_vin,omitempty"`  // spender input index for spend rows
-	Value       []byte `json:"-"`                    // raw claim value, not persisted in the event row
+	Height       int64  `json:"height"`
+	TxID         string `json:"txid"`
+	Vout         uint32 `json:"vout"`
+	Op           string `json:"op"`
+	Name         string `json:"name"`
+	ClaimID      string `json:"claim_id"` // display order (reversed internal bytes)
+	ValueLen     int    `json:"value_len"`
+	ValueSHA256  string `json:"value_sha256"`
+	Amount       int64  `json:"amount"`
+	Resolved     bool   `json:"resolved,omitempty"`      // spend rows only; false when the outpoint was unknown
+	SpendTxID    string `json:"spend_txid,omitempty"`    // spender transaction for spend rows
+	SpendVin     uint32 `json:"spend_vin,omitempty"`     // spender input index for spend rows
+	SignOutpoint string `json:"sign_outpoint,omitempty"` // publishing tx first input, wire hash then vout LE; signed-value verification material
+	Value        []byte `json:"-"`                       // raw claim value, not persisted in the event row
 }
 
 // Spend is one transaction input. The pipeline resolves it against the unspent
@@ -130,22 +131,43 @@ func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, []*w
 				claimID = id[:]
 			}
 
+			signOP := ""
+			if cs.Opcode == txscript.OP_CLAIMNAME || cs.Opcode == txscript.OP_UPDATECLAIM {
+				signOP = packSignOutpoint(tx)
+			}
+
 			info.Events = append(info.Events, Event{
-				Height:      height,
-				TxID:        txid.String(),
-				Vout:        uint32(vout),
-				Op:          OpName(cs.Opcode),
-				Name:        string(cs.Name),
-				ClaimID:     DisplayID(claimID),
-				ValueLen:    len(cs.Value),
-				ValueSHA256: hashHex(cs.Value),
-				Amount:      out.Value,
-				Value:       append([]byte(nil), cs.Value...),
+				Height:       height,
+				TxID:         txid.String(),
+				Vout:         uint32(vout),
+				Op:           OpName(cs.Opcode),
+				Name:         string(cs.Name),
+				ClaimID:      DisplayID(claimID),
+				ValueLen:     len(cs.Value),
+				ValueSHA256:  hashHex(cs.Value),
+				Amount:       out.Value,
+				SignOutpoint: signOP,
+				Value:        append([]byte(nil), cs.Value...),
 			})
 		}
 	}
 
 	return info, block.Transactions, nil
+}
+
+// packSignOutpoint packs the publishing transaction's first input outpoint as
+// verification material for signed values: wire-order previous hash, then vout
+// little-endian. The vout ordering deliberately differs from ClaimIDFromOutpoint,
+// which hashes the big-endian vout into the claim id.
+func packSignOutpoint(tx *wire.MsgTx) string {
+	if len(tx.TxIn) == 0 {
+		return ""
+	}
+	po := tx.TxIn[0].PreviousOutPoint
+	var buf [36]byte
+	copy(buf[:32], po.Hash[:])
+	binary.LittleEndian.PutUint32(buf[32:], po.Index)
+	return hex.EncodeToString(buf[:])
 }
 
 func isClaimOpcode(op byte) bool {
