@@ -300,13 +300,14 @@ func capTokenRows(rows []TokenPointer) []TokenPointer {
 }
 
 // TokenShardSet accumulates pointer rows per slot so each checkpoint commits only
-// the slots its newly added rows touched. Add hashes every row once into its
-// slot buffer and keeps the buffer sorted, folded, and capped; Write marshals and
-// digests only the dirty slots and reuses the previous manifest's entries for the
-// clean ones, so a full-chain scan does work linear in each range's new rows
-// instead of quadratic in the accumulated coverage. The daemon holds one set for
-// its run: startup seeds it from the verified coverage and each range adds only
-// that range's rows at its durability boundary.
+// the slots its newly added rows touched. Add groups a range's rows by slot,
+// sorts and folds each group once, then merges it into the slot buffer in a
+// single pass -- no resort of history the range did not add to -- so a touched
+// slot costs one linear pass over its accumulated rows and untouched slots are
+// never read. Write marshals and digests only dirty slots and keeps clean ones
+// byte-stable through the state file, so an unchanged rewrite commits identical
+// bytes. The daemon holds one set for its run: startup seeds it from the verified
+// coverage and each range adds only that range's rows at its durability boundary.
 type TokenShardSet struct {
 	slots map[int][]TokenPointer
 	dirty map[int]bool
@@ -320,27 +321,95 @@ func NewTokenShardSet() *TokenShardSet {
 	}
 }
 
-// Add folds rows into the set: each row is hashed once into its slot buffer, and
-// every touched slot is re-sorted, folded by token/name/claim id keeping the
-// newest height, and capped per token. Rows added across several calls end up in
-// exactly the buffers one Add over their union would produce -- a claim whose
-// update lands in a later range than its original collapses to one pointer there
-// too, at the newer height. An empty add touches nothing.
+// Add folds rows into the set. Rows are grouped by slot, each group sorted and
+// folded once, then merged into the slot's existing buffer in a single pass: a
+// touched slot costs one linear pass over its accumulated rows plus its new rows,
+// with no repeated resort of history the range did not add to. Cap eviction runs
+// only when a slot crosses the cap. Untouched slots are never read. Rows added
+// across several calls end up in exactly the buffers one Add over their union
+// would produce -- a claim whose update lands in a later range than its original
+// collapses to one pointer there too, at the newer height. An empty add touches
+// nothing.
 func (s *TokenShardSet) Add(rows []TokenPointer) {
-	touched := make(map[int]struct{}, len(rows))
+	fresh := make(map[int][]TokenPointer, len(rows))
 	for _, row := range rows {
 		slot := tokenSlot(row.Token, tokenShardBits)
-		s.slots[slot] = append(s.slots[slot], row)
-		touched[slot] = struct{}{}
+		fresh[slot] = append(fresh[slot], row)
 	}
-	for slot := range touched {
-		buf := s.slots[slot]
-		sort.Slice(buf, func(i, j int) bool { return lessTokenPointer(buf[i], buf[j]) })
-		buf = foldTokenRows(buf)
-		buf = capTokenRows(buf)
-		s.slots[slot] = buf
+	for slot, batch := range fresh {
+		sort.Slice(batch, func(i, j int) bool { return lessTokenPointer(batch[i], batch[j]) })
+		batch = foldTokenRows(batch)
+		merged := mergeTokenBuffers(s.slots[slot], batch)
+		if len(merged) > tokenRowCap {
+			merged = capTokenRows(merged)
+		}
+		s.slots[slot] = merged
 		s.dirty[slot] = true
 	}
+}
+
+// mergeTokenBuffers merges two canonically ordered, folded buffers into one
+// canonical buffer. The branch compares rows by the fold key -- token, name, and
+// claim id -- not by the full row: height is the canonical order's last tiebreak,
+// so a same-key pair with different heights would otherwise look strictly ordered
+// and both copies would be kept. Same-key pairs collapse to the newer height;
+// equal heights are byte-identical rows, so either copy commits the same bytes.
+// The result stays sorted and folded, which is the invariant that lets the next
+// Add merge again without resorting history.
+func mergeTokenBuffers(old, fresh []TokenPointer) []TokenPointer {
+	merged := make([]TokenPointer, 0, len(old)+len(fresh))
+	i, j := 0, 0
+	for i < len(old) || j < len(fresh) {
+		switch {
+		case i >= len(old):
+			merged = append(merged, fresh[j])
+			j++
+		case j >= len(fresh):
+			merged = append(merged, old[i])
+			i++
+		case compareTokenKeys(old[i], fresh[j]) < 0:
+			merged = append(merged, old[i])
+			i++
+		case compareTokenKeys(old[i], fresh[j]) > 0:
+			merged = append(merged, fresh[j])
+			j++
+		default:
+			if fresh[j].Height > old[i].Height {
+				merged = append(merged, fresh[j])
+			} else {
+				merged = append(merged, old[i])
+			}
+			i++
+			j++
+		}
+	}
+	return merged
+}
+
+// compareTokenKeys orders two rows by token, name, and claim id -- the key that
+// identifies one pointer per claim under one token -- ignoring height. Different
+// keys order exactly as the canonical row order does; equal keys differ only in
+// height, which is what the merge collapses on.
+func compareTokenKeys(a, b TokenPointer) int {
+	if a.Token != b.Token {
+		if a.Token < b.Token {
+			return -1
+		}
+		return 1
+	}
+	if a.Name != b.Name {
+		if a.Name < b.Name {
+			return -1
+		}
+		return 1
+	}
+	if a.ClaimID != b.ClaimID {
+		if a.ClaimID < b.ClaimID {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 // Write commits the set into dir bound to height, trieHeight, and tipHash: one
