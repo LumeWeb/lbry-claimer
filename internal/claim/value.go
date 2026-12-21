@@ -18,6 +18,19 @@ const (
 	sourceKindBTInfohash = "btinfohash"
 )
 
+// Format-version envelope markers leading modern claim values (spec.lbry.com
+// "Signing"). Version 0x01 is a channel signature: a 20-byte channel claim ID
+// and a 64-byte signature follow the version byte, then the protobuf metadata.
+// Version 0x00 carries no signature. Neither marker can start a protobuf
+// message: both encode field number 0, which does not exist.
+const (
+	valueVersionUnsigned = 0x00
+	valueVersionSigned   = 0x01
+
+	// signedHeaderSize is the version byte + channel claim ID + signature.
+	signedHeaderSize = 1 + 20 + 64
+)
+
 // ValueSource is one content hash a claim value declares, with the kind of
 // that hash: sourceKindSDHash is LBRY's own short-content hash, sourceKindHash
 // is the generic source-hash field, and sourceKindBTInfohash is a torrent
@@ -59,12 +72,14 @@ type ValueMeta struct {
 	Sources []ValueSource
 }
 
-// Decode tries the legacy JSON form first, then the legacy v1 protobuf wrapper,
-// then the current v2 message. The v1 wrapper is tried before v2 because its
-// required varint fields 1 and 2 are wire-type incompatible with the v2 message
-// fields: a v2 value cannot satisfy both checks, and trying v1 after v2 would
-// misread a legacy Stream (field 3) as a v2 collection. An empty value is not
-// an error: claim supports carry no value.
+// Decode reads every form the chain carries a claim value in: the early JSON
+// metadata, the bare legacy v1 protobuf wrapper, the bare v2 message, and the
+// modern format-version envelope wrapping v2 metadata with an optional channel
+// signature. The v1 wrapper is tried before v2 because its required varint
+// fields 1 and 2 are wire-type incompatible with the v2 message fields: a v2
+// value cannot satisfy both checks, and trying v1 after v2 would misread a
+// legacy Stream (field 3) as a v2 collection. An empty value is not an error:
+// claim supports carry no value.
 func Decode(value []byte) (*ValueMeta, MetaStatus) {
 	if len(value) == 0 {
 		return nil, MetaNotAValue
@@ -74,6 +89,19 @@ func Decode(value []byte) (*ValueMeta, MetaStatus) {
 	// carried "ver".
 	if trimmed := bytes.TrimSpace(value); len(trimmed) > 0 && trimmed[0] == '{' {
 		return decodeLegacyJSON(trimmed)
+	}
+
+	// Modern values lead with a one-byte format version before the v2 metadata.
+	// Neither marker can start a protobuf message -- both encode field number
+	// 0 -- so routing on it is unambiguous.
+	switch value[0] {
+	case valueVersionUnsigned:
+		return decodeEnvelope(value[1:])
+	case valueVersionSigned:
+		if len(value) < signedHeaderSize {
+			return nil, MetaMalformed
+		}
+		return decodeEnvelope(value[signedHeaderSize:])
 	}
 
 	var v1 legacypb.Claim
@@ -87,12 +115,31 @@ func Decode(value []byte) (*ValueMeta, MetaStatus) {
 
 	var v2 pb.Claim
 	if err := proto.Unmarshal(value, &v2); err == nil {
-		if v2.GetType() != nil {
-			return fromV2(&v2), MetaOK
-		}
-		if v2.GetTitle() != "" || v2.GetDescription() != "" || len(v2.GetTags()) > 0 {
-			return &ValueMeta{}, MetaUnsupportedVersion
-		}
+		return v2Result(&v2)
+	}
+	return nil, MetaMalformed
+}
+
+// v2Result reads a parsed v2 message: a known type oneof carries content, and
+// recognizable metadata without a type is an unsupported version. Otherwise
+// the value is malformed.
+func v2Result(c *pb.Claim) (*ValueMeta, MetaStatus) {
+	if c.GetType() != nil {
+		return fromV2(c), MetaOK
+	}
+	if c.GetTitle() != "" || c.GetDescription() != "" || len(c.GetTags()) > 0 {
+		return &ValueMeta{}, MetaUnsupportedVersion
+	}
+	return nil, MetaMalformed
+}
+
+// decodeEnvelope reads the v2 metadata inside a format-version envelope. An
+// empty envelope body -- the shape support dummy values have -- decodes as
+// malformed, the status it received before envelopes were understood.
+func decodeEnvelope(meta []byte) (*ValueMeta, MetaStatus) {
+	var v2 pb.Claim
+	if err := proto.Unmarshal(meta, &v2); err == nil {
+		return v2Result(&v2)
 	}
 	return nil, MetaMalformed
 }
