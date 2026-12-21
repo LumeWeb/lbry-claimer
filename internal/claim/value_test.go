@@ -220,14 +220,21 @@ func TestMetaStatusStrings(t *testing.T) {
 // "Signing"). Filler bytes stand in for the ID and signature; Decode reads
 // only their layout.
 func wrapEnvelope(meta []byte, signed bool) []byte {
-	out := make([]byte, 0, signedHeaderSize+len(meta))
-	if signed {
-		out = append(out, valueVersionSigned)
-		out = append(out, bytes.Repeat([]byte{0xab}, 20)...)
-		out = append(out, bytes.Repeat([]byte{0xcd}, 64)...)
-	} else {
-		out = append(out, valueVersionUnsigned)
+	if !signed {
+		return append([]byte{valueVersionUnsigned}, meta...)
 	}
+	return wrapEnvelopeWithID(meta, bytes.Repeat([]byte{0xab}, 20))
+}
+
+// wrapEnvelopeWithID lays metadata out the way the chain carries a channel-
+// signed claim value: version byte, chid, filler signature, then metadata. The
+// signature is never verified -- Decode reads only layout and records the
+// claimed linkage.
+func wrapEnvelopeWithID(meta []byte, chid []byte) []byte {
+	out := make([]byte, 0, signedHeaderSize+len(meta))
+	out = append(out, valueVersionSigned)
+	out = append(out, chid...)
+	out = append(out, bytes.Repeat([]byte{0xcd}, 64)...)
 	return append(out, meta...)
 }
 
@@ -281,6 +288,101 @@ func TestDecodeEnvelopeDegenerate(t *testing.T) {
 	}
 	if _, status := Decode(wrapEnvelope(nil, true)); status != MetaMalformed {
 		t.Errorf("empty envelope body: status = %v", status)
+	}
+}
+
+// TestDecodeEnvelopeCarriesChannelID pins that a signed envelope's channel
+// claim ID surfaces as display-order hex -- internal bytes reversed, matching
+// event rows and lbcd's ClaimID.String() -- while every earlier form carries
+// none. The ID records the claimed linkage; it does not verify the signature.
+func TestDecodeEnvelopeCarriesChannelID(t *testing.T) {
+	meta := mustMarshal(t, &pb.Claim{
+		Type: &pb.Claim_Stream{Stream: &pb.Stream{Source: &pb.Source{SdHash: []byte{4, 5}}}},
+	})
+
+	var chid [20]byte
+	for i := range chid {
+		chid[i] = byte(i + 1)
+	}
+	// Internal bytes 01..14 reverse to display order 14..01.
+	wantDisplay := "14131211100f0e0d0c0b0a090807060504030201"
+
+	m, status := Decode(wrapEnvelopeWithID(meta, chid[:]))
+	if status != MetaOK || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.ChannelID != wantDisplay {
+		t.Errorf("ChannelID = %q, want display-order hex %q", m.ChannelID, wantDisplay)
+	}
+
+	m, status = Decode(wrapEnvelope(meta, false))
+	if status != MetaOK || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.ChannelID != "" {
+		t.Errorf("unsigned ChannelID = %q, want empty", m.ChannelID)
+	}
+
+	m, status = Decode(mustMarshal(t, &pb.Claim{Title: "bare v2 metadata"}))
+	if status != MetaUnsupportedVersion || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.ChannelID != "" {
+		t.Errorf("bare v2 ChannelID = %q, want empty", m.ChannelID)
+	}
+
+	certType := legacypb.Claim_certificateType
+	certVersion := legacypb.Certificate__0_0_1
+	keyType := legacypb.KeyType_NIST256p
+	claimVersion := legacypb.Claim__0_0_1
+	legacy := mustMarshal(t, &legacypb.Claim{
+		Version:     &claimVersion,
+		ClaimType:   &certType,
+		Certificate: &legacypb.Certificate{Version: &certVersion, KeyType: &keyType, PublicKey: []byte{0x01, 0x02}},
+	})
+	m, status = Decode(legacy)
+	if status != MetaOK || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.ChannelID != "" {
+		t.Errorf("legacy ChannelID = %q, want empty", m.ChannelID)
+	}
+
+	m, status = Decode([]byte(`{"ver": "0.0.3", "title": "Old Title"}`))
+	if status != MetaOK || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.ChannelID != "" {
+		t.Errorf("JSON ChannelID = %q, want empty", m.ChannelID)
+	}
+}
+
+// TestDecodeRealSignedChannelID pins the channel linkage on two real chain
+// values: each envelope's channel claim ID in display order. The two IDs differ
+// -- different channels signed the two claims -- and neither ID is derivable
+// from the value's own fields, only from its signature envelope.
+func TestDecodeRealSignedChannelID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"signed post", realSignedPost, "858a7bd318d9114b19f593f79c7efbb13798c676"},
+		{"tagged stream", realTaggedStream, "c18a5b080006c221ad310fdbceed19650feb45fc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value, err := hex.DecodeString(tc.raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, status := Decode(value)
+			if status != MetaOK || m == nil {
+				t.Fatalf("status = %v, meta = %+v", status, m)
+			}
+			if m.ChannelID != tc.want {
+				t.Errorf("ChannelID = %q, want %q", m.ChannelID, tc.want)
+			}
+		})
 	}
 }
 

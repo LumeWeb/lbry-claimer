@@ -93,6 +93,13 @@ trimmed -- to the claim that carries it, capped per token to its newest entries,
 derived from each range's raw claim values in `values.bin`, rewritten after each
 range's checkpoint and bound to the same triple; `trie.LookupToken` verifies
 each slot's sha256 on fetch.
+`trie.ChannelShardsDir` and
+`trie.ChannelShardsManifestPath` own the channel view the same way: pointer rows
+mapping a signing channel's claim id to the items it published, one row per item
+at its newest height; a row is kept only when the item's signed envelope verifies
+against a key the channel had published by the item's height, gathered from
+verified coverage, and
+`trie.LookupChannel` verifies each slot's sha256 on fetch.
 
 **Structs.** Keep only fields something reads.
 
@@ -104,7 +111,9 @@ the entities domain, and `trie.WinnersShardsFormat` and the winners-shards
 domain that also pins slot placement, and `trie.EntityShardsFormat` and the
 entities-shards domain, and `trie.ContentShardsFormat` and the content-shards
 domain that also pins slot placement, and `trie.TokenShardsFormat` and the
-token-shards domain that also pins slot placement.
+token-shards domain that also pins slot placement, and
+`trie.ChannelShardsFormat` and the channel-shards domain that also pins slot
+placement.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
 index already written, so change it only with the user's approval. The same
 applies to the wire User-Agent.

@@ -1568,6 +1568,118 @@ func TestRunWritesContentShards(t *testing.T) {
 	}
 }
 
+// TestRunWritesChannelShards proves the daemon wires the channel view through
+// its commit window: the manifest lands bound to the checkpoint, an unknown
+// channel reads as no rows, and a deleted manifest rebuilds on restart. The
+// fixtures predate signed-value envelopes -- no fixture value names a channel
+// -- so the view is empty here by era, not by defect; the row behavior itself
+// is pinned in the trie package tests with synthetic envelopes.
+func TestRunWritesChannelShards(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	// First run: scan the window; the channel manifest lands in the trie directory.
+	runToTip(New(cfg, lv.Logger, src))
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := ranges[len(ranges)-1]
+	trieDir := trie.Dir(cfg.Scan.DataDir)
+
+	md, err := os.ReadFile(trie.ChannelShardsManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read channel shards manifest: %v", err)
+	}
+	var m trie.ShardManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		t.Fatalf("decode channel shards manifest: %v", err)
+	}
+	if m.Format != trie.ChannelShardsFormat || m.Height != last.To || m.TipHash != last.Manifest.TipHash {
+		t.Fatalf("channel shards manifest = %+v, want format %s height %d tip %s",
+			m, trie.ChannelShardsFormat, last.To, last.Manifest.TipHash)
+	}
+	if m.TrieHeight != int64(spendsTip-spendsFrom+1) {
+		t.Fatalf("channel shards manifest trie height = %d, want %d", m.TrieHeight, spendsTip-spendsFrom+1)
+	}
+	// The fixture values predate signed envelopes: no row names a channel, so the
+	// view is empty and honest rather than wrong.
+	if m.Count != 0 || m.Slots != 0 {
+		t.Fatalf("channel manifest count/slots = %d/%d, want 0/0 (fixture era has no signed values)", m.Count, m.Slots)
+	}
+	if got := countShardFiles(t, trie.ChannelShardsDir(trieDir)); got != m.Slots {
+		t.Errorf("channel shard files = %d, manifest slots = %d", got, m.Slots)
+	}
+
+	unknown := "0000000000000000000000000000000000000000000000000000000000000000"
+	if got, err := trie.LookupChannel(trieDir, unknown); err != nil || len(got) != 0 {
+		t.Errorf("LookupChannel(unknown channel) = (%+v, %v), want no pointers", got, err)
+	}
+
+	// Delete the manifest and restart: the daemon must rebuild the shards from
+	// the seeded coverage rather than fail or export nothing.
+	if err := os.Remove(trie.ChannelShardsManifestPath(trieDir)); err != nil {
+		t.Fatal(err)
+	}
+	src2, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src2))
+
+	if !trie.ChannelShardsBound(trieDir, last.To, int64(spendsTip-spendsFrom+1), last.Manifest.TipHash) {
+		t.Fatal("rebuilt channel shards are not bound to the checkpoint")
+	}
+	md, err = os.ReadFile(trie.ChannelShardsManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read rebuilt channel shards manifest: %v", err)
+	}
+	var rebuilt trie.ShardManifest
+	if err := json.Unmarshal(md, &rebuilt); err != nil {
+		t.Fatalf("decode rebuilt channel shards manifest: %v", err)
+	}
+	if rebuilt.Count != 0 || rebuilt.Slots != 0 {
+		t.Errorf("rebuilt channel manifest count/slots = %d/%d, want 0/0", rebuilt.Count, rebuilt.Slots)
+	}
+}
+
 // flakySource fails RawBlockAt at chosen heights a bounded number of times and
 // delegates otherwise. It exists to exercise the daemon's retry path.
 type flakySource struct {

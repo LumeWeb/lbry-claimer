@@ -8,6 +8,8 @@ import (
 	"github.com/golang/protobuf/proto"
 	legacypb "github.com/lbryio/types/v1/go"
 	pb "github.com/lbryio/types/v2/go"
+
+	"go.lumeweb.com/lbry-claimer/internal/chain"
 )
 
 // Content hash kinds on the wire. Kinds keep equal hex strings from different
@@ -27,8 +29,12 @@ const (
 	valueVersionUnsigned = 0x00
 	valueVersionSigned   = 0x01
 
+	// channelIDSize is the channel claim ID's width inside a signed envelope:
+	// 20 raw bytes between the version byte and the signature.
+	channelIDSize = 20
+
 	// signedHeaderSize is the version byte + channel claim ID + signature.
-	signedHeaderSize = 1 + 20 + 64
+	signedHeaderSize = 1 + channelIDSize + 64
 )
 
 // ValueSource is one content hash a claim value declares, with the kind of
@@ -66,14 +72,22 @@ func (s MetaStatus) String() string {
 
 // ValueMeta is the part of a decoded claim value the archive reads today: the
 // content sources the claim declares, in sdhash-then-hash-then-infohash order,
-// plus the claim title and its tags. Tags exist only from the v2 era onward;
-// the JSON and legacy v1 forms carry no tag field. Description and stream kind
-// are still left out -- nothing reads them yet; add a field when a consumer
-// asks for it.
+// plus the claim title and its tags, and for signed values the channel claim
+// ID whose key signed it. Tags exist only from the v2 era onward; the JSON and
+// legacy v1 forms carry no tag field. Description and stream kind are still
+// left out -- nothing reads them yet; add a field when a consumer asks for it.
 type ValueMeta struct {
 	Sources []ValueSource
 	Title   string
 	Tags    []string
+
+	// ChannelID is the display-order hex claim ID of the channel whose key
+	// signed this value: the envelope's channel claim ID reversed to match
+	// event rows and lbcd's ClaimID.String(). It records the claimed linkage;
+	// verifying the signature against the channel's public key is not this
+	// decoder's job. Only signed envelopes carry it -- they exist from about
+	// height 600k onward; every earlier form carries none.
+	ChannelID string
 }
 
 // Decode reads every form the chain carries a claim value in: the early JSON
@@ -105,7 +119,15 @@ func Decode(value []byte) (*ValueMeta, MetaStatus) {
 		if len(value) < signedHeaderSize {
 			return nil, MetaMalformed
 		}
-		return decodeEnvelope(value[signedHeaderSize:])
+		m, status := decodeEnvelope(value[signedHeaderSize:])
+		if m != nil {
+			// The envelope's channel claim ID is internal-order bytes; surface it
+			// in display order so it matches event rows and lbcd IDs. The linkage
+			// is what the envelope claims -- verifying the signature against the
+			// channel's public key is not this decoder's job.
+			m.ChannelID = chain.DisplayID(value[1 : 1+channelIDSize])
+		}
+		return m, status
 	}
 
 	var v1 legacypb.Claim
