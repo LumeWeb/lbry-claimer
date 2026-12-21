@@ -183,6 +183,22 @@ token alone, so a reader resolves a word to its slot and fetches that one file t
 find every claim carrying it, checking the slot's checksum before trusting its
 rows.
 
+Beside it the daemon writes the channel view: pointer rows mapping a signing
+channel's claim ID to the items it published. The link is cryptographic rather
+than a value field: a signed envelope names the signing channel, and a row is
+kept only when the item's signature verifies against that channel's public key,
+which comes from certificate claims inside the verified coverage. Items whose
+channel key is not yet in coverage, items with no usable sign outpoint, and
+items whose signature fails are left out; each range logs how many of each it
+saw. Rows fold to one entry per item at its newest height. It follows the same
+rewrite cadence and bindings; stale or missing files are rebuilt from verified
+coverage.
+
+A sharded copy of the channel view sits beside it as well: one file per occupied
+hash slot, with a manifest bound to the same checkpoint state. A reader resolves
+a channel claim ID to its slot and fetches that one file to list everything that
+channel published, checking the slot's checksum before trusting its rows.
+
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 
