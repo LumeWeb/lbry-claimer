@@ -170,6 +170,19 @@ hash alone, so a reader resolves a content hash to its slot and fetches that one
 file to learn which claims declare it, checking the slot's checksum before
 trusting its rows.
 
+Beside it the daemon writes the token view: pointer rows mapping an indexed word
+or tag to the claims that carry it. Titles contribute their word tokens and tags
+contribute whole tags, lowercased and trimmed; a claim updating with unchanged
+wording adds no second row, and each token keeps only its newest entries so one
+lookup stays small. It follows the same rewrite cadence and bindings; stale or
+missing files are rebuilt from verified coverage.
+
+A sharded copy of the token view sits beside it as well: one file per occupied
+hash slot, with a manifest bound to the same checkpoint state. Slots key on the
+token alone, so a reader resolves a word to its slot and fetches that one file to
+find every claim carrying it, checking the slot's checksum before trusting its
+rows.
+
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 
@@ -238,6 +251,6 @@ from the event log.
     internal/logging   zap
     internal/scan      the output contract, roots, inclusion checks, and verifier
     internal/source    the mempool client and the fixture reader
-    internal/trie      claim trie state, checkpoint, winner, entity, and content views
+    internal/trie      claim trie state, checkpoint, winner, entity, content, and token views
 
 See `AGENTS.md` for how to build, test, and work in this repository.
