@@ -214,6 +214,16 @@ from the manifest alone and fetches only those, checking each chunk's checksum
 before trusting its rows; a missing or tampered chunk fails loudly rather than
 silently truncating the listing.
 
+Beside it the daemon writes the uri view: one row per claim that carries a
+source url, so a reader can resolve whatever locator a client stored there
+straight to the claim that carries it. The url is stored exactly as decoded,
+with no scheme parsing, no case folding, and no normalization, and lookups compare
+whole strings, so two textual forms of one locator are two rows; a reader holding
+a variant re-encodes and tries that form. Rows live in hash slots like the other
+sharded views, each slot checked against its own checksum before its rows are
+trusted. No claim in any era measured so far carries a source url, so the view
+starts empty until clients begin writing one.
+
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 

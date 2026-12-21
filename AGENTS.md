@@ -106,6 +106,13 @@ claim under its name, folded to its newest height, sorted by lowercased name so
 prefix browsing stays contiguous; rows live in byte-capped chunks in global sort
 order with a sparse boundary manifest, and `trie.LookupNames` verifies each
 chunk's sha256 on fetch.
+`trie.UriShardsDir` and
+`trie.UriShardsManifestPath` own the uri view the same way: pointer rows
+mapping a claim's source url, stored exactly as decoded with no scheme parsing or
+normalization, to the claim that carries it, rewritten after each range's
+checkpoint and bound to the same triple; `trie.LookupURI` compares whole
+strings, so a variant of a stored url is a different key, and verifies each
+slot's sha256 on fetch.
 
 **Structs.** Keep only fields something reads.
 
@@ -119,7 +126,8 @@ entities-shards domain, and `trie.ContentShardsFormat` and the content-shards
 domain that also pins slot placement, and `trie.TokenShardsFormat` and the
 token-shards domain that also pins slot placement, and
 `trie.ChannelShardsFormat` and the channel-shards domain that also pins slot
-placement, and `trie.NameShardsFormat` for the name directory, which has no
+placement, and `trie.UriShardsFormat` and the uri-shards domain that also pins
+slot placement, and `trie.NameShardsFormat` for the name directory, which has no
 placement domain: its layout is the global sort order its manifest records
 directly.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
