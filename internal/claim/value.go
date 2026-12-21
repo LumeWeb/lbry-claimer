@@ -81,6 +81,13 @@ type ValueMeta struct {
 	Title   string
 	Tags    []string
 
+	// URI is the verbatim source URL string when a v2 claim carries one in
+	// its stream source: an opaque locator such as ipfs://... stored exactly
+	// as decoded, with no scheme parsing, case folding, or normalization. The
+	// view layer decides what to do with it. Older forms have no such column
+	// and carry none.
+	URI string
+
 	// ChannelID is the display-order hex claim ID of the channel whose key
 	// signed this value: the envelope's channel claim ID reversed to match
 	// event rows and lbcd's ClaimID.String(). It records the claimed linkage;
@@ -243,6 +250,7 @@ func fromV2(c *pb.Claim) *ValueMeta {
 		m.Sources = appendHash(m.Sources, sourceKindSDHash, s.GetSdHash())
 		m.Sources = appendHash(m.Sources, sourceKindHash, s.GetHash())
 		m.Sources = appendHash(m.Sources, sourceKindBTInfohash, s.GetBtInfohash())
+		m.URI = s.GetUrl()
 	}
 	return m
 }

@@ -497,3 +497,36 @@ func TestDecodeV2CarriesTitleAndTags(t *testing.T) {
 		t.Errorf("tags = %+v, want %+v", m.Tags, want)
 	}
 }
+
+// TestDecodeCarriesSourceURI pins that a v2 stream claim's source URL
+// surfaces verbatim on ValueMeta.URI, and that claims without one carry an
+// empty string. The field is opaque: no scheme parsing or normalization, so
+// these cases fail against a decoder that drops the column or edits it.
+func TestDecodeCarriesSourceURI(t *testing.T) {
+	meta := mustMarshal(t, &pb.Claim{
+		Type: &pb.Claim_Stream{Stream: &pb.Stream{
+			Source: &pb.Source{Url: "ipfs://QmExample", SdHash: []byte{4, 5}},
+		}},
+	})
+	m, status := Decode(wrapEnvelope(meta, false))
+	if status != MetaOK || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.URI != "ipfs://QmExample" {
+		t.Errorf("URI = %q, want the verbatim source url", m.URI)
+	}
+	if len(m.Sources) != 1 || m.Sources[0].Kind != sourceKindSDHash {
+		t.Errorf("sources = %+v, want only the sdhash source", m.Sources)
+	}
+
+	noURL := mustMarshal(t, &pb.Claim{
+		Type: &pb.Claim_Stream{Stream: &pb.Stream{Source: &pb.Source{SdHash: []byte{4, 5}}}},
+	})
+	m, status = Decode(wrapEnvelope(noURL, false))
+	if status != MetaOK || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.URI != "" {
+		t.Errorf("URI = %q, want empty when the claim carries none", m.URI)
+	}
+}
