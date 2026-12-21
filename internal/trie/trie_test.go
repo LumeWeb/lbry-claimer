@@ -639,7 +639,7 @@ func TestWriteWinnersShardsRoundTrip(t *testing.T) {
 		}
 	}
 	for slot := 0; slot < 1<<shardBits; slot++ {
-		_, err := os.Stat(filepath.Join(WinnersShardsDir(dir), shardFileName(slot)))
+		_, err := os.Stat(filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, slot)))
 		if occupied[slot] && err != nil {
 			t.Errorf("occupied slot %d has no file", slot)
 		}
@@ -686,7 +686,7 @@ func TestWriteWinnersShardsPrunesUnoccupied(t *testing.T) {
 		t.Fatalf("first write: %v", err)
 	}
 	dropSlot := winnerSlot(dropName, shardBits)
-	dropPath := filepath.Join(WinnersShardsDir(dir), shardFileName(dropSlot))
+	dropPath := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, dropSlot))
 	if _, err := os.Stat(dropPath); err != nil {
 		t.Fatalf("departed name's slot file missing before second write: %v", err)
 	}
@@ -744,7 +744,7 @@ func TestWriteWinnersShardsSkipUnchanged(t *testing.T) {
 	// Tamper with the kept name's slot file; its bytes no longer match what the
 	// manifest records.
 	keepSlot := winnerSlot(keepName, shardBits)
-	keepPath := filepath.Join(WinnersShardsDir(dir), shardFileName(keepSlot))
+	keepPath := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, keepSlot))
 	data, err := os.ReadFile(keepPath)
 	if err != nil {
 		t.Fatalf("read kept slot: %v", err)
@@ -766,7 +766,7 @@ func TestWriteWinnersShardsSkipUnchanged(t *testing.T) {
 	// Delete the other name's slot file: the stat check fails, so the rewrite
 	// puts it back.
 	otherSlot := winnerSlot(otherName, shardBits)
-	if err := os.Remove(filepath.Join(WinnersShardsDir(dir), shardFileName(otherSlot))); err != nil {
+	if err := os.Remove(filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, otherSlot))); err != nil {
 		t.Fatalf("remove other slot: %v", err)
 	}
 	if _, err := WriteWinnersShards(dir, winners, 30, 5, "tip-c"); err != nil {

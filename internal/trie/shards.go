@@ -10,8 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
-	"strings"
 )
 
 const (
@@ -136,7 +134,7 @@ func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeigh
 		data := buf.Bytes()
 		sum := sha256.Sum256(data)
 		sha := hex.EncodeToString(sum[:])
-		file := shardFileName(slot)
+		file := shardFileName(shardBits, slot)
 		path := filepath.Join(WinnersShardsDir(dir), file)
 		// Slot files are written atomically, so a crash cannot leave a partial
 		// one behind; an unchanged slot's existing file is therefore already
@@ -171,7 +169,7 @@ func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeigh
 		if e.IsDir() {
 			continue
 		}
-		slot, ok := parseShardName(e.Name())
+		slot, ok := parseShardFileName(e.Name(), shardBits)
 		if !ok || keep[slot] {
 			continue
 		}
@@ -188,28 +186,6 @@ func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeigh
 		return nil, err
 	}
 	return &m, nil
-}
-
-func shardFileName(slot int) string { return fmt.Sprintf("%04d.jsonl", slot) }
-
-// parseShardName reports whether name is this writer's slot file for slot. It
-// accepts exactly the four-digit .jsonl shape shardFileName produces, so
-// temporary files and anything else in the directory are never matched.
-func parseShardName(name string) (int, bool) {
-	base := strings.TrimSuffix(name, ".jsonl")
-	if base == name || len(base) != 4 {
-		return 0, false
-	}
-	for i := 0; i < len(base); i++ {
-		if base[i] < '0' || base[i] > '9' {
-			return 0, false
-		}
-	}
-	slot, err := strconv.Atoi(base)
-	if err != nil || slot < 0 || slot >= 1<<shardBits {
-		return 0, false
-	}
-	return slot, true
 }
 
 // loadPrevShards reads the manifest already in dir and returns its slots keyed

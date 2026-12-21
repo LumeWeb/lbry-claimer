@@ -164,38 +164,3 @@ func LoadWinners(dir string) (map[string]Winner, *WinnersManifest, error) {
 	}
 	return winners, &m, nil
 }
-
-// writeFileAtomic writes data through a temp file in the same directory and
-// renames it into place, mirroring SaveCheckpoint's cleanup discipline.
-func writeFileAtomic(path string, data []byte, tempPattern string) error {
-	f, err := os.CreateTemp(filepath.Dir(path), tempPattern)
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	ok := false
-	defer func() {
-		// Best-effort cleanup on the failure paths: the real errors are already
-		// reported by the code below, so these discards only remove leftovers.
-		_ = f.Close()
-		if !ok {
-			_ = os.Remove(tmp)
-		}
-	}()
-	// Exported artifacts are world-readable, matching scan's and index's
-	// writers; os.CreateTemp defaults to 0600.
-	if err := f.Chmod(0o644); err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	ok = true
-	return nil
-}

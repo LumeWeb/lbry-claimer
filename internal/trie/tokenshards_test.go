@@ -54,17 +54,6 @@ func TestV2ValueCarriesTitleAndTags(t *testing.T) {
 	}
 }
 
-func TestTokenSlotDeterministic(t *testing.T) {
-	first := tokenSlot("hello world", tokenShardBits)
-	second := tokenSlot("hello world", tokenShardBits)
-	if first != second {
-		t.Errorf("tokenSlot unstable: %d then %d", first, second)
-	}
-	if first < 0 || first >= 1<<tokenShardBits {
-		t.Errorf("tokenSlot %d outside [0, %d)", first, 1<<tokenShardBits)
-	}
-}
-
 func TestWriteTokenShardsRoundTrip(t *testing.T) {
 	events := []chain.Event{
 		// alpha declares "Hello World" tagged golang, then updates with the same
@@ -122,7 +111,7 @@ func TestWriteTokenShardsRoundTrip(t *testing.T) {
 		if got[0] != w {
 			t.Errorf("LookupToken(%q)[0] = %+v, want %+v (fold keeps the newest height)", w.Token, got[0], w)
 		}
-		file := tokenShardFileName(tokenSlot(w.Token, tokenShardBits))
+		file := shardFileName(tokenShardBits, shardSlot(tokenShardDomain, w.Token, tokenShardBits))
 		data, err := os.ReadFile(filepath.Join(TokenShardsDir(dir), file))
 		if err != nil {
 			t.Fatalf("slot file %s missing: %v", file, err)
@@ -138,7 +127,7 @@ func TestWriteTokenShardsRoundTrip(t *testing.T) {
 	// canonical order.
 	slotSet := map[int]bool{}
 	for _, w := range want {
-		slotSet[tokenSlot(w.Token, tokenShardBits)] = true
+		slotSet[shardSlot(tokenShardDomain, w.Token, tokenShardBits)] = true
 	}
 	if m.Slots != len(slotSet) {
 		t.Errorf("manifest slots = %d, want %d", m.Slots, len(slotSet))
@@ -149,7 +138,7 @@ func TestWriteTokenShardsRoundTrip(t *testing.T) {
 	}
 	sort.Ints(occupied)
 	for _, slot := range occupied {
-		file := tokenShardFileName(slot)
+		file := shardFileName(tokenShardBits, slot)
 		data, err := os.ReadFile(filepath.Join(TokenShardsDir(dir), file))
 		if err != nil {
 			t.Fatal(err)
@@ -158,7 +147,7 @@ func TestWriteTokenShardsRoundTrip(t *testing.T) {
 		if split < 0 {
 			t.Fatalf("slot file %s has no header line", file)
 		}
-		var header tokenShardHeader
+		var header slotHeader
 		if err := json.Unmarshal(data[:split], &header); err != nil {
 			t.Fatalf("slot %s header decode: %v", file, err)
 		}
@@ -307,7 +296,7 @@ func TestWriteTokenShardsPrunesUnoccupied(t *testing.T) {
 	keep := "alpha"
 	var drop string
 	for _, cand := range []string{"beta", "gamma", "delta", "epsilon", "zeta"} {
-		if tokenSlot(cand, tokenShardBits) != tokenSlot(keep, tokenShardBits) {
+		if shardSlot(tokenShardDomain, cand, tokenShardBits) != shardSlot(tokenShardDomain, keep, tokenShardBits) {
 			drop = cand
 			break
 		}
@@ -324,8 +313,8 @@ func TestWriteTokenShardsPrunesUnoccupied(t *testing.T) {
 	if _, err := WriteTokenShards(dir, both, 10, 2, "tip-a"); err != nil {
 		t.Fatal(err)
 	}
-	dropSlot := tokenSlot(drop, tokenShardBits)
-	dropPath := filepath.Join(TokenShardsDir(dir), tokenShardFileName(dropSlot))
+	dropSlot := shardSlot(tokenShardDomain, drop, tokenShardBits)
+	dropPath := filepath.Join(TokenShardsDir(dir), shardFileName(tokenShardBits, dropSlot))
 	if _, err := os.Stat(dropPath); err != nil {
 		t.Fatalf("drop slot file missing before prune: %v", err)
 	}
@@ -355,7 +344,7 @@ func TestWriteTokenShardsSkipUnchanged(t *testing.T) {
 	termA := "alpha"
 	var termB string
 	for _, cand := range []string{"beta", "gamma", "delta", "epsilon", "zeta"} {
-		if tokenSlot(cand, tokenShardBits) != tokenSlot(termA, tokenShardBits) {
+		if shardSlot(tokenShardDomain, cand, tokenShardBits) != shardSlot(tokenShardDomain, termA, tokenShardBits) {
 			termB = cand
 			break
 		}
@@ -373,10 +362,10 @@ func TestWriteTokenShardsSkipUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	slotA := tokenSlot(termA, tokenShardBits)
-	slotB := tokenSlot(termB, tokenShardBits)
-	pathA := filepath.Join(TokenShardsDir(dir), tokenShardFileName(slotA))
-	pathB := filepath.Join(TokenShardsDir(dir), tokenShardFileName(slotB))
+	slotA := shardSlot(tokenShardDomain, termA, tokenShardBits)
+	slotB := shardSlot(tokenShardDomain, termB, tokenShardBits)
+	pathA := filepath.Join(TokenShardsDir(dir), shardFileName(tokenShardBits, slotA))
+	pathB := filepath.Join(TokenShardsDir(dir), shardFileName(tokenShardBits, slotB))
 
 	// Tamper with slot A, then rewrite identical coverage: the skip path trusts
 	// the recorded sha256, not the file's integrity, so the tamper survives and
@@ -440,8 +429,8 @@ func TestLookupToken(t *testing.T) {
 		t.Fatalf("LookupToken(reader) = (%+v, %v), want the alpha pointer", got, err)
 	}
 
-	slot := tokenSlot("reader", tokenShardBits)
-	path := filepath.Join(TokenShardsDir(dir), tokenShardFileName(slot))
+	slot := shardSlot(tokenShardDomain, "reader", tokenShardBits)
+	path := filepath.Join(TokenShardsDir(dir), shardFileName(tokenShardBits, slot))
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -470,7 +459,7 @@ func TestLookupToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var m TokenShardsManifest
+	var m ShardManifest
 	if err := json.Unmarshal(md, &m); err != nil {
 		t.Fatal(err)
 	}
@@ -494,8 +483,6 @@ func TestLookupToken(t *testing.T) {
 	}
 }
 
-// TestTokenShardsBound pins the binding check the daemon reconciles against:
-// bound only to the exact checkpoint triple, and false for a missing view.
 // TestLookupTokenNormalizesQuery pins that a query is normalized the way
 // tokenKeys stores keys -- lowercased and trimmed -- so case- or padding-varied
 // queries resolve to stored keys instead of silently missing them. The value
@@ -523,6 +510,8 @@ func TestLookupTokenNormalizesQuery(t *testing.T) {
 	}
 }
 
+// TestTokenShardsBound pins the binding check the daemon reconciles against:
+// bound only to the exact checkpoint triple, and false for a missing view.
 func TestTokenShardsBound(t *testing.T) {
 	events := []chain.Event{
 		{Height: 1, Op: opClaimName, Name: "alpha", ClaimID: "c1", Value: v2Value("Bound Term")},

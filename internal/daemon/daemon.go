@@ -828,8 +828,8 @@ func (r *Runner) reconcileTokenShards(ranges []scan.Range) error {
 // state. Callers sit at a durability boundary: after a range's rows have joined
 // the set and its checkpoint saved, or after a reconcile committed the seeded
 // coverage. Only the slots the set marks dirty are re-committed; the rest keep
-// the previous manifest's entries.
-func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.TokenShardsManifest, error) {
+// the files already on disk.
+func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.ShardManifest, error) {
 	m, err := r.tokenShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write token shards: %w", err)
