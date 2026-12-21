@@ -97,7 +97,8 @@ each slot's sha256 on fetch.
 `trie.ChannelShardsManifestPath` own the channel view the same way: pointer rows
 mapping a signing channel's claim id to the items it published, one row per item
 at its newest height; a row is kept only when the item's signed envelope verifies
-against that channel's certificate key, gathered from verified coverage, and
+against a key the channel had published by the item's height, gathered from
+verified coverage, and
 `trie.LookupChannel` verifies each slot's sha256 on fetch.
 
 **Structs.** Keep only fields something reads.

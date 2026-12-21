@@ -186,8 +186,10 @@ rows.
 Beside it the daemon writes the channel view: pointer rows mapping a signing
 channel's claim ID to the items it published. The link is cryptographic rather
 than a value field: a signed envelope names the signing channel, and a row is
-kept only when the item's signature verifies against that channel's public key,
-which comes from certificate claims inside the verified coverage. Items whose
+kept only when the item's signature verifies against one of the keys that
+channel had published by the time the item arrived, gathered from certificate
+claims inside the verified coverage. A channel that later updates its
+certificate keeps both sets of rows under the same id. Items whose
 channel key is not yet in coverage, items with no usable sign outpoint, and
 items whose signature fails are left out; each range logs how many of each it
 saw. Rows fold to one entry per item at its newest height. It follows the same

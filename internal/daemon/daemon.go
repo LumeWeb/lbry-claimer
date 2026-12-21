@@ -52,10 +52,10 @@ type Runner struct {
 	// rows touch. Only the signed era carries a channel linkage; earlier eras add
 	// nothing.
 	channelShards *trie.ChannelShardSet
-	// channelKeys maps each certificate claim's display id to its channel public
-	// key point, gathered from every verified event so an item signed by a
-	// certificate claimed in an earlier range still verifies.
-	channelKeys map[string][]byte
+	// channelKeys maps each certificate claim's display id to the keys it has
+	// published, in arrival order, gathered from every verified event so an item
+	// signed by a certificate claimed in an earlier range still verifies.
+	channelKeys map[string][]trie.ChannelKey
 	// ct is the claim trie committed to after each range; ext tracks the
 	// unspent claim outputs its extractor needs across restarts. Both are set
 	// by openTrie before the scan loop starts.
@@ -413,7 +413,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	// fatal like the rest of the commit window. Only the signed era contributes:
 	// pre-envelope values name no channel.
 	for k, v := range trie.ChannelKeysFrom(res.Events) {
-		r.channelKeys[k] = v
+		r.channelKeys[k] = append(r.channelKeys[k], v...)
 	}
 	rows, st := trie.ChannelRowsFrom(res.Events, r.channelKeys)
 	r.log.Info("channel verification",

@@ -89,7 +89,7 @@ func channelShardView(dir string) shardView {
 // commit through a fresh set. The daemon holds a ChannelShardSet across its run
 // instead, adding each range's rows so a checkpoint commits only the slots those
 // rows touch. Only claim_name and update_claim events whose signed value verifies
-// against its certificate's key carry a linkage; supports, spends, unsigned-era
+// against a key its certificate published carry a linkage; supports, spends, unsigned-era
 // values, malformed values, and failed verifications add nothing. Rows are sorted
 // by channel, claim id, and height, with one
 // row kept per item -- the newest declaration wins -- so a rewrite of unchanged
@@ -105,18 +105,27 @@ func WriteChannelShards(dir string, events []chain.Event, height, trieHeight int
 	return s.Write(dir, height, trieHeight, tipHash)
 }
 
+// ChannelKey is one published certificate key and the height its claim event
+// arrived at. Verification admits only keys published at or before an item.
+type ChannelKey struct {
+	Point  []byte
+	Height int64
+}
+
 // ChannelKeysFrom gathers each certificate claim's public key point, keyed by the
 // certificate's display claim ID -- the id a signed item envelope names in its
-// channel field. Callers keep one map across ranges so an item can verify against
-// a certificate claimed in an earlier range.
-func ChannelKeysFrom(events []chain.Event) map[string][]byte {
-	keys := make(map[string][]byte)
+// channel field. A claim can publish more than one key over its life; every
+// publication is kept, with the height it arrived at, so an item verifies against
+// any key published by then. Callers keep one map across ranges so an item can
+// verify against a certificate claimed in an earlier range.
+func ChannelKeysFrom(events []chain.Event) map[string][]ChannelKey {
+	keys := make(map[string][]ChannelKey)
 	for _, ev := range events {
 		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
 			continue
 		}
 		if pub, ok := claim.CertificatePublicKey(ev.Value); ok {
-			keys[ev.ClaimID] = pub
+			keys[ev.ClaimID] = append(keys[ev.ClaimID], ChannelKey{Point: pub, Height: ev.Height})
 		}
 	}
 	return keys
@@ -124,8 +133,9 @@ func ChannelKeysFrom(events []chain.Event) map[string][]byte {
 
 // ChannelStats counts how a batch of events classified under signature
 // verification. Signed is every declaring event whose value names a channel;
-// Verified those whose signature checks out against the gathered key; Failed
-// those that do not; UnknownKey those whose certificate was never gathered; and
+// Verified those whose signature checks out against a key published at or
+// before them; Failed those that check out against none; UnknownKey those whose
+// certificate was never gathered; and
 // BadOutpoint those with missing or undecodable signing-outpoint material. Rows
 // exist only for Verified events, so every exclusion is counted, never silent.
 type ChannelStats struct {
@@ -138,7 +148,15 @@ type ChannelStats struct {
 
 // ChannelRowsFrom decodes each declaring event's value into pointer rows: one
 // row per item whose signed envelope names a channel and whose signature verifies
-// against that channel's certificate key from keys. The check needs only the
+// against one of that channel's published keys, restricted to keys published at
+// or before the item's height. A channel may publish more than one key; an
+// update re-certificates under a new key without changing the claim id, so items
+// signed with either key attribute to the same channel. The restriction keeps
+// rows identical across build paths: keys accumulated batch by batch during a
+// live scan and keys gathered from the whole coverage resolve each item the
+// same way, because a later certificate never retroactively admits an earlier
+// item and an earlier one never drops out when its key is superseded. The check
+// needs only the
 // envelope and the outpoint material, not decodable metadata: a value whose
 // wrapped metadata carries an unsupported version still names its signing
 // channel, so status is not branched on -- a nil meta or an empty ChannelID
@@ -148,7 +166,7 @@ type ChannelStats struct {
 // channel re-signs with the same channel claim ID, so it collapses to its
 // newest row instead of duplicating it. The result is the shape
 // ChannelShardSet.Add folds further rows into.
-func ChannelRowsFrom(events []chain.Event, keys map[string][]byte) ([]ChannelPointer, ChannelStats) {
+func ChannelRowsFrom(events []chain.Event, keys map[string][]ChannelKey) ([]ChannelPointer, ChannelStats) {
 	var rows []ChannelPointer
 	var st ChannelStats
 	for _, ev := range events {
@@ -162,8 +180,8 @@ func ChannelRowsFrom(events []chain.Event, keys map[string][]byte) ([]ChannelPoi
 			continue
 		}
 		st.Signed++
-		pub, ok := keys[m.ChannelID]
-		if !ok {
+		published := keys[m.ChannelID]
+		if len(published) == 0 {
 			st.UnknownKey++
 			continue
 		}
@@ -174,7 +192,17 @@ func ChannelRowsFrom(events []chain.Event, keys map[string][]byte) ([]ChannelPoi
 			st.BadOutpoint++
 			continue
 		}
-		if !claim.VerifySignedValue(ev.Value, pub, outpoint) {
+		verified := false
+		for _, k := range published {
+			if k.Height > ev.Height {
+				continue // published after the item: not yet attributable
+			}
+			if claim.VerifySignedValue(ev.Value, k.Point, outpoint) {
+				verified = true
+				break
+			}
+		}
+		if !verified {
 			st.Failed++
 			continue
 		}

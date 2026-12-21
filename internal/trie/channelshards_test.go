@@ -297,7 +297,7 @@ func TestChannelShardSetAddAcrossSplitsMatchesOneShot(t *testing.T) {
 	split := NewChannelShardSet()
 	keys := ChannelKeysFrom(first)
 	for k, v := range ChannelKeysFrom(second) {
-		keys[k] = v
+		keys[k] = append(keys[k], v...)
 	}
 	rows1, _ := ChannelRowsFrom(first, keys)
 	split.Add(rows1)
@@ -638,4 +638,72 @@ func TestChannelRowsFromVerifiedOnly(t *testing.T) {
 	if len(rows) != 0 || st.Signed != 4 || st.UnknownKey != 4 {
 		t.Errorf("no-key batch: rows = %+v, stats = %+v, want none and four unknown", rows, st)
 	}
+}
+
+// TestChannelRowsRotationDeterminism pins that a channel updating its
+// certificate to a second key yields identical rows whether built in
+// range-sized batches during a live scan or rebuilt from the whole coverage.
+// Items signed with the first key must survive a rebuild; an item signed with
+// a key published only later stays out on both paths, the way processing-time
+// verification would have excluded it.
+func TestChannelRowsRotationDeterminism(t *testing.T) {
+	pair := newChannelPair(t, 9)
+	priv2, err := btcec.NewPrivateKey(btcec.S256())
+	if err != nil {
+		t.Fatalf("generate rotated key: %v", err)
+	}
+	certBody2, err := proto.Marshal(&pb.Claim{Type: &pb.Claim_Channel{Channel: &pb.Channel{PublicKey: pkixDER(t, priv2.PubKey().SerializeUncompressed())}}})
+	if err != nil {
+		t.Fatalf("marshal rotated certificate: %v", err)
+	}
+	rotated := pair
+	rotated.priv = priv2
+	rotated.certValue = append([]byte{0x00}, certBody2...)
+
+	events := []chain.Event{
+		pair.certEvent(1), // the channel publishes its first key
+		{Height: 2, Op: opUpdateClaim, Name: "first", ClaimID: "c1", Value: pair.sign(t, "First"), SignOutpoint: pair.outpointHex},
+		{Height: 2, Op: opUpdateClaim, Name: "early", ClaimID: "c3", Value: rotated.sign(t, "Early"), SignOutpoint: pair.outpointHex},
+		rotated.certEvent(3), // the channel updates to its second key, same claim id
+		{Height: 4, Op: opUpdateClaim, Name: "second", ClaimID: "c2", Value: rotated.sign(t, "Second"), SignOutpoint: pair.outpointHex},
+	}
+	want := map[string]int64{"c1": 2, "c2": 4}
+
+	rowsByClaim := func(rows []ChannelPointer) map[string]int64 {
+		out := make(map[string]int64, len(rows))
+		for _, r := range rows {
+			out[r.ClaimID] = r.Height
+		}
+		return out
+	}
+	check := func(path string, rows []ChannelPointer) {
+		got := rowsByClaim(rows)
+		for id, h := range want {
+			if got[id] != h {
+				t.Errorf("%s: row %s height = %d, want %d", path, id, got[id], h)
+			}
+		}
+		for id := range got {
+			if _, ok := want[id]; !ok {
+				t.Errorf("%s: unexpected row %s", path, id)
+			}
+		}
+	}
+
+	// Rebuild path: one pass over the whole coverage.
+	rebuildRows, _ := ChannelRowsFrom(events, ChannelKeysFrom(events))
+	check("rebuild", rebuildRows)
+
+	// Incremental path: batches arrive range by range; keys accumulate with the
+	// daemon's merge rule and each batch's rows join the union.
+	var incremental []ChannelPointer
+	keys := map[string][]ChannelKey{}
+	for _, batch := range [][]chain.Event{events[0:3], events[3:5]} {
+		for k, v := range ChannelKeysFrom(batch) {
+			keys[k] = append(keys[k], v...)
+		}
+		rows, _ := ChannelRowsFrom(batch, keys)
+		incremental = append(incremental, rows...)
+	}
+	check("incremental", incremental)
 }
