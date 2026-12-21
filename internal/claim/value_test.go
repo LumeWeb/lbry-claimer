@@ -22,7 +22,8 @@ func mustMarshal(t *testing.T, m proto.Message) []byte {
 // TestDecodeV2StreamSources pins the v2 path: every content hash the stream
 // source declares becomes a ValueSource in sdhash-then-hash-then-infohash
 // order, hex-encoded. Adaptation from the reference test: it asserted the full
-// metadata shape; this decoder carries only sources.
+// metadata shape; this decoder carries sources, title, and tags, and this
+// case declares none of the latter.
 func TestDecodeV2StreamSources(t *testing.T) {
 	raw := mustMarshal(t, &pb.Claim{
 		Type: &pb.Claim_Stream{Stream: &pb.Stream{
@@ -81,8 +82,8 @@ func TestDecodeV2NonStreamDeclaresNoContent(t *testing.T) {
 }
 
 // TestDecodeV1StreamAndCertificate ports the reference legacy-wrapper cases:
-// a stream source of type lbry_sd_hash decodes as an sdhash, and a certificate
-// declares no content source.
+// a stream source of type lbry_sd_hash decodes as an sdhash, the stream title
+// comes from legacy metadata, and a certificate declares neither.
 func TestDecodeV1StreamAndCertificate(t *testing.T) {
 	version := legacypb.Claim__0_0_1
 	claimType := legacypb.Claim_streamType
@@ -126,6 +127,9 @@ func TestDecodeV1StreamAndCertificate(t *testing.T) {
 	if len(m.Sources) != 1 || m.Sources[0] != want {
 		t.Errorf("sources = %+v, want [%+v]", m.Sources, want)
 	}
+	if m.Title != "Legacy" || len(m.Tags) != 0 {
+		t.Errorf("title = %q tags = %+v, want %q and no tags", m.Title, m.Tags, "Legacy")
+	}
 
 	certType := legacypb.Claim_certificateType
 	certVersion := legacypb.Certificate__0_0_1
@@ -149,12 +153,16 @@ func TestDecodeV1StreamAndCertificate(t *testing.T) {
 }
 
 // TestDecodeLegacyJSON pins the early JSON form: content hashes come from the
-// sources object as hex strings, sdhash first. A JSON value without "ver" or
-// with broken syntax is malformed.
+// sources object as hex strings, sdhash first, and the title comes from the
+// title field; the form carries no tags. A JSON value without "ver" or with
+// broken syntax is malformed.
 func TestDecodeLegacyJSON(t *testing.T) {
-	m, status := Decode([]byte(`{"ver": "0.0.3", "sources": {"lbry_sd_hash": "aabb", "hash": "ccdd"}}`))
+	m, status := Decode([]byte(`{"ver": "0.0.3", "title": "Old Title", "sources": {"lbry_sd_hash": "aabb", "hash": "ccdd"}}`))
 	if status != MetaOK || m == nil {
 		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.Title != "Old Title" {
+		t.Errorf("title = %q, want %q", m.Title, "Old Title")
 	}
 	want := []ValueSource{
 		{Kind: sourceKindSDHash, Hash: "aabb"},
@@ -294,7 +302,7 @@ const realSignedPost = "0176c69837b1fb7e9cf793f5194b11d918d37b8a85" +
 
 // TestDecodeRealSignedStreamValue decodes that real value: the embedded v2
 // metadata declares the stream's sdhash and generic hash, in
-// sdhash-then-hash order. Fails without envelope routing (malformed), which
+// sdhash-then-hash order, title "test123", and no tags. Fails without envelope routing (malformed), which
 // is the silent drop channel-signed claims suffered before this fix.
 func TestDecodeRealSignedStreamValue(t *testing.T) {
 	value, err := hex.DecodeString(realSignedPost)
@@ -316,5 +324,74 @@ func TestDecodeRealSignedStreamValue(t *testing.T) {
 		if m.Sources[i] != want[i] {
 			t.Errorf("source %d = %+v, want %+v", i, m.Sources[i], want[i])
 		}
+	}
+	if m.Title != "test123" || len(m.Tags) != 0 {
+		t.Errorf("title = %q tags = %+v, want %q and no tags", m.Title, m.Tags, "test123")
+	}
+}
+
+// realTaggedStream is a channel-signed claim value from the chain that carries
+// tags: height 2249024, txid
+// 6b6f194aa364a0d223cecbbbabae63a240e3ec7602d87ad3ef494af458609cbf, vout 0,
+// claim_name "CH-111-to-120-Twinkle-story", claim_id
+// 332d60372acc67ef2c867fb0df08ae377ec408ff, from the tip-window scan of
+// mempool.lbry.org blocks. It pins that tags decode as whole strings exactly
+// as written on chain -- inner spaces and punctuation included; normalization
+// is a query-side concern, not a decoder one.
+const realTaggedStream = "01fc45eb0f6519edcedb0f31ad21c20600085b8ac143b79b7ece7651f9c1b9bef484ffc32ea567" +
+	"55465497fedd6570c7470e1cb43309466e9213a516c4212b3933716acb9fce657f45214d19b148" +
+	"8771a38d964fc90aaf010a95010a30e210b7280e6da913f45fb596c85cb8f9d7627dce29e62594" +
+	"983f1d871edfc80083cc512565542ec15eee96605c8a2ff8121f43482031313120746f20313230" +
+	"205477696e6b6c652073746f72792e6d703418f3dc9e3a2209766964656f2f6d703432306ccc6f" +
+	"8a9846c87bf6ffd3ecbc745ac192aa80e9a313e3a4d0a7c6b152745ba288b40c6a0761eab4027c" +
+	"f66266e2a2001a044e6f6e652890f69ed9065a0908800f10b80818bf01421b4348203131312074" +
+	"6f20313230205477696e6b6c652073746f727952412a3f68747470733a2f2f7468756d62732e6f" +
+	"647963646e2e636f6d2f3731353238306461306433303031646139366265633038303330313433" +
+	"3334362e776562705a0573746f72795a1066696c6d202620616e696d6174696f6e62020801"
+
+// TestDecodeRealTaggedStreamValue decodes that real value: the title comes
+// through unchanged and both tags appear as whole strings with punctuation and
+// inner space preserved. Fails without tag population.
+func TestDecodeRealTaggedStreamValue(t *testing.T) {
+	value, err := hex.DecodeString(realTaggedStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, status := Decode(value)
+	if status != MetaOK || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if want := "CH 111 to 120 Twinkle story"; m.Title != want {
+		t.Errorf("title = %q, want %q", m.Title, want)
+	}
+	wantTags := []string{"story", "film & animation"}
+	if len(m.Tags) != len(wantTags) {
+		t.Fatalf("tags = %+v, want %+v", m.Tags, wantTags)
+	}
+	for i := range wantTags {
+		if m.Tags[i] != wantTags[i] {
+			t.Errorf("tag %d = %q, want %q", i, m.Tags[i], wantTags[i])
+		}
+	}
+}
+
+// TestDecodeV2CarriesTitleAndTags pins that title and tags populate for every
+// type oneof, not only streams: a channel claim carrying both decodes them.
+// Fails if population moves inside the stream branch of fromV2.
+func TestDecodeV2CarriesTitleAndTags(t *testing.T) {
+	m, status := Decode(mustMarshal(t, &pb.Claim{
+		Type:  &pb.Claim_Channel{Channel: &pb.Channel{}},
+		Title: "A Channel",
+		Tags:  []string{"channel", "media & arts"},
+	}))
+	if status != MetaOK || m == nil {
+		t.Fatalf("status = %v, meta = %+v", status, m)
+	}
+	if m.Title != "A Channel" {
+		t.Errorf("title = %q, want %q", m.Title, "A Channel")
+	}
+	want := []string{"channel", "media & arts"}
+	if len(m.Tags) != len(want) || m.Tags[0] != want[0] || m.Tags[1] != want[1] {
+		t.Errorf("tags = %+v, want %+v", m.Tags, want)
 	}
 }
