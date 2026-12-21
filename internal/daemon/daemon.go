@@ -41,6 +41,11 @@ type Runner struct {
 	// that range's rows, so a checkpoint commits only the slots those rows touch
 	// instead of re-processing the whole view.
 	contentShards *trie.ContentShardSet
+	// tokenShards accumulates the decoded token pointer rows per slot over every
+	// verified event: startup seeds it from the coverage and each range adds only
+	// that range's rows, so a checkpoint commits only the slots those rows touch
+	// instead of re-processing the whole view.
+	tokenShards *trie.TokenShardSet
 	// ct is the claim trie committed to after each range; ext tracks the
 	// unspent claim outputs its extractor needs across restarts. Both are set
 	// by openTrie before the scan loop starts.
@@ -119,6 +124,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	// every later step adds only its own range's rows.
 	r.contentShards = trie.NewContentShardSet()
 	r.contentShards.Add(trie.ContentRowsFrom(r.events))
+	// The token view indexes the words and tags claims carry, so it seeds from
+	// the same verified events: its slot set starts from the whole coverage here,
+	// and every later step adds only its own range's rows.
+	r.tokenShards = trie.NewTokenShardSet()
+	r.tokenShards.Add(trie.TokenRowsFrom(r.events))
 	// Register the close before openTrie: a failure inside openTrie can leave
 	// an opened claim trie behind, and without the defer its repositories stay
 	// held.
@@ -143,6 +153,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	if err := r.reconcileContentShards(ranges); err != nil {
+		return err
+	}
+	if err := r.reconcileTokenShards(ranges); err != nil {
 		return err
 	}
 	r.log.Info("daemon started",
@@ -359,6 +372,15 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	r.contentShards.Add(trie.ContentRowsFrom(res.Events))
 	if _, err := r.writeContentShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write content shards: %w", errTrieCommit, err)
+	}
+	// The token view is an alias index of the words and tags claims carry, so
+	// readers can find a claim by what it says rather than by name or content
+	// hash. This range's rows join the cached slot set here -- hashed once, at the
+	// only durability boundary -- and the commit rewrites only the slots those rows
+	// touch; a failure here is fatal like the rest of the commit window.
+	r.tokenShards.Add(trie.TokenRowsFrom(res.Events))
+	if _, err := r.writeTokenShards(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write token shards: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -777,5 +799,41 @@ func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.Content
 		return nil, fmt.Errorf("write content shards: %w", err)
 	}
 	r.log.Info("content shards written", zap.Int("rows", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// reconcileTokenShards makes the sharded token view match the trie state on disk
+// before the loop starts. When the shard manifest is bound to the current
+// checkpoint it is left as-is; when it is missing or stale the shards are
+// committed from the slot set seeded from every verified event at startup --
+// whose raw values seed() refilled from each range's values.bin -- so an idle
+// daemon still exports them. A cold start has neither state nor coverage to
+// reconcile against; its first range write produces the shards.
+func (r *Runner) reconcileTokenShards(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	if trie.TokenShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("token shards state unusable; rebuilding from verified coverage")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeTokenShards(last.To, last.Manifest.TipHash)
+	return err
+}
+
+// writeTokenShards commits the cached token slot set bound to the given checkpoint
+// state. Callers sit at a durability boundary: after a range's rows have joined
+// the set and its checkpoint saved, or after a reconcile committed the seeded
+// coverage. Only the slots the set marks dirty are re-committed; the rest keep
+// the previous manifest's entries.
+func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.TokenShardsManifest, error) {
+	m, err := r.tokenShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write token shards: %w", err)
+	}
+	r.log.Info("token shards written", zap.Int("rows", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
 	return m, nil
 }
