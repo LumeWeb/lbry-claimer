@@ -13,6 +13,14 @@ LOW=$(printf '%s' "$PREFIX" | tr '[:upper:]' '[:lower:]')
 MANIFEST="$DATA_DIR/trie/name-shards-manifest.json"
 [ -f "$MANIFEST" ] || { echo "no manifest at $MANIFEST" >&2; exit 1; }
 
+# Shell tools fold case ASCII-only, while the directory sorts by Go strings.ToLower.
+# A non-ASCII prefix would be placed against boundaries in the wrong order, so
+# this variant refuses it and points at the Unicode-aware Python example.
+if printf '%s' "$PREFIX" | LC_ALL=C grep -q '[^ -~]'; then
+  echo "prefix contains non-ASCII characters; use lookup_name_prefix.py instead" >&2
+  exit 1
+fi
+
 CHUNKS=$(jq -r .chunks "$MANIFEST")
 # The walk opens at the last boundary at or below the query and continues while
 # each later boundary still carries the prefix. jq does the lowercase compare,

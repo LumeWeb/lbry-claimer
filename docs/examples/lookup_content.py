@@ -41,6 +41,10 @@ def main() -> int:
     slot_path = os.path.join(data_dir, "trie", "content-shards", f"{slot:0{width}d}.jsonl")
     print(f"slot={slot} file={slot_path}")
 
+    if not os.path.exists(slot_path):
+        print("no rows carry this hash")
+        return 0
+
     with open(slot_path, "rb") as fh:
         raw = fh.read()
     head, _, body = raw.partition(b"\n")

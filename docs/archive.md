@@ -183,10 +183,10 @@ verified rows=1
 
 The runnable copies of every example below live in `docs/examples/`:
 `lookup_content.sh`, `lookup_content.py`, `lookup_content.mjs`, `lookup_token.sh`,
-`lookup_entity.sh`, `lookup_channel.sh`, `lookup_uri.sh`, and
-`lookup_name_prefix.sh`. The bash ones need `sha256sum` and `jq`; the Python one
-needs nothing beyond the standard library; the JavaScript one needs Node with
-`node:crypto` and `node:fs`.
+`lookup_entity.sh`, `lookup_channel.sh`, `lookup_uri.sh`,
+`lookup_name_prefix.sh`, and `lookup_name_prefix.py`. The bash ones need
+`sha256sum` and `jq`; the Python ones need nothing beyond the standard library;
+the JavaScript one needs Node with `node:crypto` and `node:fs`.
 
 ## The other situations, in bash
 
@@ -229,6 +229,23 @@ $ ./lookup_name_prefix.sh /tmp/vt-data "dpv"
 chunks=4 walk=(0) prefix=dpv
 {"name":"dpvanjq5rf4-odysee","claim_id":"54100d9ecf7eb52667115b08625f61e83503180b","height":2249472}
 ```
+
+The bash variant folds case ASCII-only, because shell tools cannot reproduce the
+writer's Unicode `strings.ToLower` order. It refuses a prefix containing non-ASCII
+characters and points at the Python example, which folds with `str.lower` and walks
+the same boundaries:
+
+```
+$ ./lookup_name_prefix.sh /tmp/vt-data "¿no-sabes"
+prefix contains non-ASCII characters; use lookup_name_prefix.py instead
+
+$ python3 lookup_name_prefix.py /tmp/vt-data "¿no-sabes"
+chunks=4 walk=[3] prefix=¿no-sabes
+{"name": "¿No-sabes-qué-hacer-con-las-claras-de-huevo_-¡Esta-tarta-te-dejará-sin-palabras!-Tarta-Pavlova.", "claim_id": "f3a0d18c932a64c9dc7a34a15fffcce857ce6353", "height": 2249697}
+```
+
+The mixed-case prefix lands in chunk three and returns the name as stored, with
+case preserved.
 
 ## Content kinds, including torrent hashes
 

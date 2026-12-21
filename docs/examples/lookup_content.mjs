@@ -1,7 +1,7 @@
 // Look one content hash up in a sharded content view.
 // Usage: node lookup_content.mjs DATA_DIR CONTENT_HASH
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 const DOMAIN = "lbry-content/shards/1\n";
@@ -28,6 +28,11 @@ const slot = slotFor(key);
 const width = String(1 << BITS).length;
 const slotPath = path.join(dataDir, "trie", "content-shards", `${String(slot).padStart(width, "0")}.jsonl`);
 console.log(`slot=${slot} file=${slotPath}`);
+
+if (!existsSync(slotPath)) {
+  console.log("no rows carry this hash");
+  process.exit(0);
+}
 
 const raw = readFileSync(slotPath);
 const split = raw.indexOf(0x0a);
