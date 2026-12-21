@@ -56,6 +56,11 @@ type Runner struct {
 	// published, in arrival order, gathered from every verified event so an item
 	// signed by a certificate claimed in an earlier range still verifies.
 	channelKeys map[string][]trie.ChannelKey
+	// nameShards accumulates the directory rows over every verified event: startup
+	// seeds it from the coverage and each range adds only that range's rows. The
+	// layout is position-global, so a checkpoint commits the directory bound to its
+	// state, skipping chunk files whose bytes are unchanged.
+	nameShards *trie.NameShardSet
 	// ct is the claim trie committed to after each range; ext tracks the
 	// unspent claim outputs its extractor needs across restarts. Both are set
 	// by openTrie before the scan loop starts.
@@ -148,6 +153,12 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.channelKeys = trie.ChannelKeysFrom(r.events)
 	seedRows, _ := trie.ChannelRowsFrom(r.events, r.channelKeys)
 	r.channelShards.Add(seedRows)
+	// The name directory indexes every claim under its name, so it seeds from the
+	// same verified events: its row set starts from the whole coverage here, and
+	// every later step adds only its own range's rows. Naming events carry their
+	// name in the claim itself, so every era contributes rows.
+	r.nameShards = trie.NewNameShardSet()
+	r.nameShards.Add(trie.NameRowsFrom(r.events))
 	// Register the close before openTrie: a failure inside openTrie can leave
 	// an opened claim trie behind, and without the defer its repositories stay
 	// held.
@@ -178,6 +189,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	if err := r.reconcileChannelShards(ranges); err != nil {
+		return err
+	}
+	if err := r.reconcileNameShards(ranges); err != nil {
 		return err
 	}
 	r.log.Info("daemon started",
@@ -423,6 +437,15 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	r.channelShards.Add(rows)
 	if _, err := r.writeChannelShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write channel shards: %w", errTrieCommit, err)
+	}
+	// The name directory lists every claim under its name, so readers can browse and
+	// autocomplete without scanning the event log. This range's rows join the cached
+	// row set here -- the layout is position-global, so the commit re-packs the
+	// directory and skips chunk files whose bytes are unchanged; a failure here is
+	// fatal like the rest of the commit window.
+	r.nameShards.Add(trie.NameRowsFrom(res.Events))
+	if _, err := r.writeNameShards(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write name shards: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -888,6 +911,24 @@ func (r *Runner) reconcileChannelShards(ranges []scan.Range) error {
 	return err
 }
 
+// reconcileNameShards commits the seeded name directory when the on-disk state is
+// missing or bound to a different checkpoint, mirroring the other views: the rebuild
+// derives from the verified coverage already accumulated in r.events.
+func (r *Runner) reconcileNameShards(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	if trie.NameShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("name directory state unusable; rebuilding from verified coverage")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeNameShards(last.To, last.Manifest.TipHash)
+	return err
+}
+
 // writeTokenShards commits the cached token slot set bound to the given checkpoint
 // state. Callers sit at a durability boundary: after a range's rows have joined
 // the set and its checkpoint saved, or after a reconcile committed the seeded
@@ -913,5 +954,19 @@ func (r *Runner) writeChannelShards(height int64, tipHash string) (*trie.ShardMa
 		return nil, fmt.Errorf("write channel shards: %w", err)
 	}
 	r.log.Info("channel shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// writeNameShards commits the cached name row set bound to the given checkpoint state.
+// Callers sit at a durability boundary: after a range's rows have joined the set and
+// its checkpoint saved, or after a reconcile committed the seeded coverage. The layout
+// is position-global, so the commit re-packs the directory and skips only chunk files
+// whose bytes are unchanged.
+func (r *Runner) writeNameShards(height int64, tipHash string) (*trie.NameShardsManifest, error) {
+	m, err := r.nameShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write name shards: %w", err)
+	}
+	r.log.Info("name shards written", zap.Int("rows", m.Count), zap.Int("chunks", m.Chunks), zap.Int64("height", m.Height))
 	return m, nil
 }
