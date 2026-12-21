@@ -65,11 +65,15 @@ func (s MetaStatus) String() string {
 }
 
 // ValueMeta is the part of a decoded claim value the archive reads today: the
-// content sources the claim declares, in sdhash-then-hash-then-infohash order.
-// Title, description, tags, and stream kind are deliberately left out --
-// nothing reads them yet; add a field when a consumer asks for it.
+// content sources the claim declares, in sdhash-then-hash-then-infohash order,
+// plus the claim title and its tags. Tags exist only from the v2 era onward;
+// the JSON and legacy v1 forms carry no tag field. Description and stream kind
+// are still left out -- nothing reads them yet; add a field when a consumer
+// asks for it.
 type ValueMeta struct {
 	Sources []ValueSource
+	Title   string
+	Tags    []string
 }
 
 // Decode reads every form the chain carries a claim value in: the early JSON
@@ -146,15 +150,16 @@ func decodeEnvelope(meta []byte) (*ValueMeta, MetaStatus) {
 
 type legacyJSON struct {
 	Ver     string `json:"ver"`
+	Title   string `json:"title"`
 	Sources struct {
 		Hash   string `json:"hash"`
 		SDHash string `json:"lbry_sd_hash"`
 	} `json:"sources"`
 }
 
-// decodeLegacyJSON reads the early JSON claim form. Only the content sources
-// are read, so the claim type is not branched on here: a legacy value that is
-// not a stream leaves sources empty either way.
+// decodeLegacyJSON reads the early JSON claim form: content sources and title.
+// The claim type is not branched on here, so a legacy value that is not a
+// stream leaves sources empty either way. There is no tag field in this form.
 func decodeLegacyJSON(value []byte) (*ValueMeta, MetaStatus) {
 	var in legacyJSON
 	if err := json.Unmarshal(value, &in); err != nil {
@@ -163,19 +168,25 @@ func decodeLegacyJSON(value []byte) (*ValueMeta, MetaStatus) {
 	if in.Ver == "" {
 		return nil, MetaMalformed
 	}
-	m := &ValueMeta{}
+	m := &ValueMeta{Title: in.Title}
 	m.Sources = appendHex(m.Sources, sourceKindSDHash, in.Sources.SDHash)
 	m.Sources = appendHex(m.Sources, sourceKindHash, in.Sources.Hash)
 	return m, MetaOK
 }
 
-// fromV1 reads the legacy protobuf wrapper. Only stream sources carry content
-// hashes; a certificate declares none. An unhandled claim type returns nil so
-// the caller can try the v2 form.
+// fromV1 reads the legacy protobuf wrapper. Stream values carry their title on
+// metadata; only stream sources carry content hashes, and a certificate
+// declares neither. An unhandled claim type returns nil so the caller can try
+// the v2 form.
 func fromV1(c *legacypb.Claim) *ValueMeta {
 	m := &ValueMeta{}
 	switch c.GetClaimType() {
 	case legacypb.Claim_streamType:
+		// The legacy wrapper carries the title on stream metadata; the form has
+		// no tag field in any shape.
+		if md := c.GetStream().GetMetadata(); md != nil {
+			m.Title = md.GetTitle()
+		}
 		s := c.GetStream().GetSource()
 		if s == nil {
 			return m
@@ -196,11 +207,12 @@ func fromV1(c *legacypb.Claim) *ValueMeta {
 	return m
 }
 
-// fromV2 reads the current claim message. Only stream sources carry content
-// hashes; channel covers and thumbnails are metadata images, not the claim's
-// content, and nothing reads them yet, so they declare none here.
+// fromV2 reads the current claim message: the claim's title and tags on every
+// type, and stream sources for content hashes. Channel covers and thumbnails
+// are metadata images, not the claim's content, and nothing reads them yet, so
+// they declare none here.
 func fromV2(c *pb.Claim) *ValueMeta {
-	m := &ValueMeta{}
+	m := &ValueMeta{Title: c.GetTitle(), Tags: c.GetTags()}
 	if t, ok := c.GetType().(*pb.Claim_Stream); ok {
 		s := t.Stream.GetSource()
 		if s == nil {
