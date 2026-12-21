@@ -6,12 +6,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 )
 
-const (
-	entityShardsDirName      = "entities-shards"
-	entityShardsManifestName = "entities-shards-manifest.json"
-	entityShardsStateName    = "entities-shards-state.json"
-	entityShardsTempPattern  = ".claimer-entities-shards-*"
-)
+var entityShardNames = newShardScheme("entities")
 
 // EntityShardsFormat is written into every entity shards manifest. Like the
 // range, index, winners, entities, and winners shards formats, changing it
@@ -36,9 +31,9 @@ const entityShardBits = 14
 // view lives inside a trie directory, beside the winners shards. Slot files sit
 // in their own subdirectory; neither the directory nor the manifest name parses
 // as a range, so the range walk skips them with the rest of the trie state.
-func EntityShardsDir(dir string) string { return filepath.Join(dir, entityShardsDirName) }
+func EntityShardsDir(dir string) string { return filepath.Join(dir, entityShardNames.dirName) }
 func EntityShardsManifestPath(dir string) string {
-	return filepath.Join(dir, entityShardsManifestName)
+	return filepath.Join(dir, entityShardNames.manifestName)
 }
 
 // entityShardView configures the shared shard primitives for the entity view.
@@ -56,8 +51,8 @@ func entityShardView(dir string) shardView {
 		dir:      dir,
 		shardDir: EntityShardsDir(dir),
 		manifest: EntityShardsManifestPath(dir),
-		state:    filepath.Join(dir, entityShardsStateName),
-		temp:     entityShardsTempPattern,
+		state:    filepath.Join(dir, entityShardNames.stateName),
+		temp:     entityShardNames.tempPattern,
 	}
 }
 

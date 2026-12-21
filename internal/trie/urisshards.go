@@ -7,12 +7,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 )
 
-const (
-	uriShardsDirName      = "uri-shards"
-	uriShardsManifestName = "uri-shards-manifest.json"
-	uriShardsStateName    = "uri-shards-state.json"
-	uriShardsTempPattern  = ".claimer-uri-shards-*"
-)
+var uriShardNames = newShardScheme("uri")
 
 // UriShardsFormat is written into every uri shards manifest. Like the range,
 // index, winners, entities, winners shards, entity shards, content shards,
@@ -50,9 +45,9 @@ type UriPointer struct {
 // inside a trie directory, beside the content shards. Slot files sit in their
 // own subdirectory; neither the directory nor the manifest name parses as a
 // range, so the range walk skips them with the rest of the trie state.
-func UriShardsDir(dir string) string { return filepath.Join(dir, uriShardsDirName) }
+func UriShardsDir(dir string) string { return filepath.Join(dir, uriShardNames.dirName) }
 func UriShardsManifestPath(dir string) string {
-	return filepath.Join(dir, uriShardsManifestName)
+	return filepath.Join(dir, uriShardNames.manifestName)
 }
 
 // uriShardView configures the shared shard primitives for the uri view. Its
@@ -70,8 +65,8 @@ func uriShardView(dir string) shardView {
 		dir:      dir,
 		shardDir: UriShardsDir(dir),
 		manifest: UriShardsManifestPath(dir),
-		state:    filepath.Join(dir, uriShardsStateName),
-		temp:     uriShardsTempPattern,
+		state:    filepath.Join(dir, uriShardNames.stateName),
+		temp:     uriShardNames.tempPattern,
 	}
 }
 

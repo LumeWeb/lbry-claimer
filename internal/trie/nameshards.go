@@ -12,12 +12,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 )
 
-const (
-	nameShardsDirName      = "name-shards"
-	nameShardsManifestName = "name-shards-manifest.json"
-	nameShardsStateName    = "name-shards-state.json"
-	nameShardsTempPattern  = ".claimer-name-shards-*"
-)
+var nameShardNames = newShardScheme("name")
 
 // NameShardsFormat is written into every name directory manifest. Like the range,
 // index, winners, entities, and shard view formats, changing it silently invalidates
@@ -60,9 +55,9 @@ type NamePointer struct {
 // a trie directory, beside the channel shards. Chunk files sit in their own
 // subdirectory; neither the directory nor the manifest name parses as a range, so
 // the range walk skips them with the rest of the trie state.
-func NameShardsDir(dir string) string { return filepath.Join(dir, nameShardsDirName) }
+func NameShardsDir(dir string) string { return filepath.Join(dir, nameShardNames.dirName) }
 func NameShardsManifestPath(dir string) string {
-	return filepath.Join(dir, nameShardsManifestName)
+	return filepath.Join(dir, nameShardNames.manifestName)
 }
 
 // nameShardView configures the shared shard primitives for the name directory. The
@@ -78,8 +73,8 @@ func nameShardView(dir string) shardView {
 		dir:      dir,
 		shardDir: NameShardsDir(dir),
 		manifest: NameShardsManifestPath(dir),
-		state:    filepath.Join(dir, nameShardsStateName),
-		temp:     nameShardsTempPattern,
+		state:    filepath.Join(dir, nameShardNames.stateName),
+		temp:     nameShardNames.tempPattern,
 	}
 }
 

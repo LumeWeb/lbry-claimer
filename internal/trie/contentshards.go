@@ -7,12 +7,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 )
 
-const (
-	contentShardsDirName      = "content-shards"
-	contentShardsManifestName = "content-shards-manifest.json"
-	contentShardsStateName    = "content-shards-state.json"
-	contentShardsTempPattern  = ".claimer-content-shards-*"
-)
+var contentShardNames = newShardScheme("content")
 
 // ContentShardsFormat is written into every content shards manifest. Like the
 // range, index, winners, entities, winners shards, and entity shards formats,
@@ -50,9 +45,9 @@ type ContentPointer struct {
 // view lives inside a trie directory, beside the entity shards. Slot files sit
 // in their own subdirectory; neither the directory nor the manifest name parses
 // as a range, so the range walk skips them with the rest of the trie state.
-func ContentShardsDir(dir string) string { return filepath.Join(dir, contentShardsDirName) }
+func ContentShardsDir(dir string) string { return filepath.Join(dir, contentShardNames.dirName) }
 func ContentShardsManifestPath(dir string) string {
-	return filepath.Join(dir, contentShardsManifestName)
+	return filepath.Join(dir, contentShardNames.manifestName)
 }
 
 // contentShardView configures the shared shard primitives for the content view.
@@ -70,8 +65,8 @@ func contentShardView(dir string) shardView {
 		dir:      dir,
 		shardDir: ContentShardsDir(dir),
 		manifest: ContentShardsManifestPath(dir),
-		state:    filepath.Join(dir, contentShardsStateName),
-		temp:     contentShardsTempPattern,
+		state:    filepath.Join(dir, contentShardNames.stateName),
+		temp:     contentShardNames.tempPattern,
 	}
 }
 
