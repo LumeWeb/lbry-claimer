@@ -265,6 +265,9 @@ func LookupWinner(dir, name string) (Winner, bool, error) {
 	if err := json.Unmarshal(md, &m); err != nil {
 		return Winner{}, false, fmt.Errorf("decode winners shards manifest: %w", err)
 	}
+	if m.Format != WinnersShardsFormat || m.Bits != shardBits {
+		return Winner{}, false, fmt.Errorf("winners shards manifest format %q bits %d, want %q with %d bits", m.Format, m.Bits, WinnersShardsFormat, shardBits)
+	}
 	slot := winnerSlot(name, m.Bits)
 	var entry *WinnersShard
 	for i := range m.Slots {

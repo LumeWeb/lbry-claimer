@@ -854,6 +854,33 @@ func TestLookupWinner(t *testing.T) {
 			t.Error("missing shard accepted; want a read error")
 		}
 	}
+
+	// A manifest whose layout disagrees with the writer's must fail loudly;
+	// trusting its bits would resolve keys into a different slot and miss
+	// silently. Checked against a fresh view so no earlier case interferes.
+	layoutDir := filepath.Join(t.TempDir(), "layout")
+	if _, err := WriteWinnersShards(layoutDir, winners, 100, 5, "tiphash"); err != nil {
+		t.Fatal(err)
+	}
+	md, err := os.ReadFile(WinnersShardsManifestPath(layoutDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sm WinnersShardsManifest
+	if err := json.Unmarshal(md, &sm); err != nil {
+		t.Fatal(err)
+	}
+	sm.Bits = shardBits + 1
+	tamperedLayout, err := json.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(WinnersShardsManifestPath(layoutDir), tamperedLayout, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LookupWinner(layoutDir, "alpha"); err == nil {
+		t.Error("tampered bits: want an error, got a silent miss")
+	}
 }
 
 // TestWinnersShardsBound pins the manifest-only bound check: a freshly written
@@ -1245,6 +1272,35 @@ func TestLookupEntity(t *testing.T) {
 		if _, _, err := LookupEntity(dir, missing); err == nil {
 			t.Error("missing shard accepted; want a read error")
 		}
+	}
+
+	// A manifest whose layout disagrees with the writer's must fail loudly;
+	// trusting its bits would resolve keys into a different slot and miss
+	// silently. Checked against a fresh view so no earlier case interferes --
+	// an earlier deleted shard file could otherwise satisfy the error check
+	// through a read failure instead of layout rejection.
+	layoutDir := filepath.Join(t.TempDir(), "layout")
+	if _, err := WriteEntityShards(layoutDir, events, nil, 100, 5, "tiphash"); err != nil {
+		t.Fatal(err)
+	}
+	md, err := os.ReadFile(EntityShardsManifestPath(layoutDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sm EntityShardsManifest
+	if err := json.Unmarshal(md, &sm); err != nil {
+		t.Fatal(err)
+	}
+	sm.Bits = entityShardBits + 1
+	tamperedLayout, err := json.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(EntityShardsManifestPath(layoutDir), tamperedLayout, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LookupEntity(layoutDir, "alpha"); err == nil {
+		t.Error("tampered bits: want an error, got a silent miss")
 	}
 }
 
