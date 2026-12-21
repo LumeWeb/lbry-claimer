@@ -46,11 +46,16 @@ type Runner struct {
 	// that range's rows, so a checkpoint commits only the slots those rows touch
 	// instead of re-processing the whole view.
 	tokenShards *trie.TokenShardSet
-	// channelShards accumulates the item rows per slot over every verified event:
-	// startup seeds it from the coverage and each range adds only that range's
-	// rows, so a checkpoint commits only the slots those rows touch. Only the
-	// signed era carries a channel linkage; earlier eras add nothing.
+	// channelShards accumulates the verified item rows per slot over every
+	// verified event: startup seeds it from the coverage and each range adds only
+	// that range's verified rows, so a checkpoint commits only the slots those
+	// rows touch. Only the signed era carries a channel linkage; earlier eras add
+	// nothing.
 	channelShards *trie.ChannelShardSet
+	// channelKeys maps each certificate claim's display id to its channel public
+	// key point, gathered from every verified event so an item signed by a
+	// certificate claimed in an earlier range still verifies.
+	channelKeys map[string][]byte
 	// ct is the claim trie committed to after each range; ext tracks the
 	// unspent claim outputs its extractor needs across restarts. Both are set
 	// by openTrie before the scan loop starts.
@@ -136,9 +141,13 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.tokenShards.Add(trie.TokenRowsFrom(r.events))
 	// The channel directory indexes items by the channel claim ID their signed
 	// envelopes carry, so it seeds from the same verified events. Pre-envelope-era
-	// values name no channel; they contribute no rows here.
+	// values name no channel; they contribute no rows here. Certificate keys are
+	// gathered the same way, so a cold restart verifies items against certificates
+	// claimed in any earlier range.
 	r.channelShards = trie.NewChannelShardSet()
-	r.channelShards.Add(trie.ChannelRowsFrom(r.events))
+	r.channelKeys = trie.ChannelKeysFrom(r.events)
+	seedRows, _ := trie.ChannelRowsFrom(r.events, r.channelKeys)
+	r.channelShards.Add(seedRows)
 	// Register the close before openTrie: a failure inside openTrie can leave
 	// an opened claim trie behind, and without the defer its repositories stay
 	// held.
@@ -397,11 +406,23 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	}
 	// The channel directory lists a channel's items by the channel claim ID its
 	// signed values carry, so readers can walk a channel without scanning names.
-	// This range's rows join the cached slot set here -- hashed once, at the only
-	// durability boundary -- and the commit rewrites only the slots those rows
-	// touch; a failure here is fatal like the rest of the commit window. Only the
-	// signed era contributes: pre-envelope values name no channel.
-	r.channelShards.Add(trie.ChannelRowsFrom(res.Events))
+	// Each row must verify against its certificate's key: gather this range's
+	// certificates into the cumulative map first, then add only the verified rows
+	// to the cached slot set -- hashed once, at the only durability boundary --
+	// and the commit rewrites only the slots those rows touch; a failure here is
+	// fatal like the rest of the commit window. Only the signed era contributes:
+	// pre-envelope values name no channel.
+	for k, v := range trie.ChannelKeysFrom(res.Events) {
+		r.channelKeys[k] = v
+	}
+	rows, st := trie.ChannelRowsFrom(res.Events, r.channelKeys)
+	r.log.Info("channel verification",
+		zap.Int("signed", st.Signed),
+		zap.Int("verified", st.Verified),
+		zap.Int("failed", st.Failed),
+		zap.Int("unknown_key", st.UnknownKey),
+		zap.Int("bad_outpoint", st.BadOutpoint))
+	r.channelShards.Add(rows)
 	if _, err := r.writeChannelShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write channel shards: %w", errTrieCommit, err)
 	}

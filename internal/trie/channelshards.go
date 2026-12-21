@@ -1,6 +1,7 @@
 package trie
 
 import (
+	"encoding/hex"
 	"path/filepath"
 	"sort"
 
@@ -87,9 +88,10 @@ func channelShardView(dir string) shardView {
 // the cold-path entry point: derive the rows from events in one pass, then
 // commit through a fresh set. The daemon holds a ChannelShardSet across its run
 // instead, adding each range's rows so a checkpoint commits only the slots those
-// rows touch. Only claim_name and update_claim events inside a signed-value
-// envelope carry a linkage; supports, spends, unsigned-era values, and malformed
-// values add nothing. Rows are sorted by channel, claim id, and height, with one
+// rows touch. Only claim_name and update_claim events whose signed value verifies
+// against its certificate's key carry a linkage; supports, spends, unsigned-era
+// values, malformed values, and failed verifications add nothing. Rows are sorted
+// by channel, claim id, and height, with one
 // row kept per item -- the newest declaration wins -- so a rewrite of unchanged
 // coverage commits identical bytes. An unchanged slot keeps the file already on
 // disk instead; a slot whose last row left is pruned. The commit runs through
@@ -98,21 +100,57 @@ func channelShardView(dir string) shardView {
 // a half-written shard set behind a bound manifest.
 func WriteChannelShards(dir string, events []chain.Event, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
 	s := NewChannelShardSet()
-	s.Add(ChannelRowsFrom(events))
+	rows, _ := ChannelRowsFrom(events, ChannelKeysFrom(events))
+	s.Add(rows)
 	return s.Write(dir, height, trieHeight, tipHash)
 }
 
+// ChannelKeysFrom gathers each certificate claim's public key point, keyed by the
+// certificate's display claim ID -- the id a signed item envelope names in its
+// channel field. Callers keep one map across ranges so an item can verify against
+// a certificate claimed in an earlier range.
+func ChannelKeysFrom(events []chain.Event) map[string][]byte {
+	keys := make(map[string][]byte)
+	for _, ev := range events {
+		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
+			continue
+		}
+		if pub, ok := claim.CertificatePublicKey(ev.Value); ok {
+			keys[ev.ClaimID] = pub
+		}
+	}
+	return keys
+}
+
+// ChannelStats counts how a batch of events classified under signature
+// verification. Signed is every declaring event whose value names a channel;
+// Verified those whose signature checks out against the gathered key; Failed
+// those that do not; UnknownKey those whose certificate was never gathered; and
+// BadOutpoint those with missing or undecodable signing-outpoint material. Rows
+// exist only for Verified events, so every exclusion is counted, never silent.
+type ChannelStats struct {
+	Signed      int
+	Verified    int
+	Failed      int
+	UnknownKey  int
+	BadOutpoint int
+}
+
 // ChannelRowsFrom decodes each declaring event's value into pointer rows: one
-// row per item whose signed envelope names a channel. The linkage needs only
-// the envelope, not decodable metadata: a value whose wrapped metadata carries
-// an unsupported version still names its signing channel, so status is not
-// branched on -- a nil meta or an empty ChannelID skips. Rows are sorted by
+// row per item whose signed envelope names a channel and whose signature verifies
+// against that channel's certificate key from keys. The check needs only the
+// envelope and the outpoint material, not decodable metadata: a value whose
+// wrapped metadata carries an unsupported version still names its signing
+// channel, so status is not branched on -- a nil meta or an empty ChannelID
+// skips. An item with no gathered key, no usable outpoint, or a failed check
+// counts in ChannelStats and stays out of the rows. Rows are sorted by
 // channel, claim id, and height, then folded: a claim updating under its
 // channel re-signs with the same channel claim ID, so it collapses to its
 // newest row instead of duplicating it. The result is the shape
 // ChannelShardSet.Add folds further rows into.
-func ChannelRowsFrom(events []chain.Event) []ChannelPointer {
+func ChannelRowsFrom(events []chain.Event, keys map[string][]byte) ([]ChannelPointer, ChannelStats) {
 	var rows []ChannelPointer
+	var st ChannelStats
 	for _, ev := range events {
 		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
 			continue
@@ -123,6 +161,24 @@ func ChannelRowsFrom(events []chain.Event) []ChannelPointer {
 			// and every earlier form name no channel. Skipped, not fatal.
 			continue
 		}
+		st.Signed++
+		pub, ok := keys[m.ChannelID]
+		if !ok {
+			st.UnknownKey++
+			continue
+		}
+		outpoint, err := hex.DecodeString(ev.SignOutpoint)
+		if err != nil || len(outpoint) == 0 {
+			// Pre-verification ranges carry no outpoint material; the digest
+			// cannot be rebuilt, so the item stays out. Counted, not fatal.
+			st.BadOutpoint++
+			continue
+		}
+		if !claim.VerifySignedValue(ev.Value, pub, outpoint) {
+			st.Failed++
+			continue
+		}
+		st.Verified++
 		rows = append(rows, ChannelPointer{Channel: m.ChannelID, ClaimID: ev.ClaimID, Name: ev.Name, Height: ev.Height})
 	}
 	sort.Slice(rows, func(i, j int) bool { return lessChannelPointer(rows[i], rows[j]) })
@@ -135,7 +191,7 @@ func ChannelRowsFrom(events []chain.Event) []ChannelPointer {
 		}
 		folded = append(folded, rows[i])
 	}
-	return folded
+	return folded, st
 }
 
 // lessChannelPointer orders rows by channel, then item claim ID, then height:
