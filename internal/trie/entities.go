@@ -95,7 +95,7 @@ func WriteEntities(dir string, events []chain.Event, winners map[string]Winner, 
 // outputs instead of two. Each view keeps the write order, manifest, and
 // atomicity it has when written alone; the bytes are identical either way,
 // pinned by TestWriteEntityViewsMatchesIndividualWrites.
-func WriteEntityViews(dir string, events []chain.Event, winners map[string]Winner, height, trieHeight int64, tipHash string) (*EntitiesManifest, *EntityShardsManifest, error) {
+func WriteEntityViews(dir string, events []chain.Event, winners map[string]Winner, height, trieHeight int64, tipHash string) (*EntitiesManifest, *ShardManifest, error) {
 	rows, claimCount := groupEntities(events, winners)
 	entities, err := writeEntitiesFile(dir, rows, claimCount, height, trieHeight, tipHash)
 	if err != nil {

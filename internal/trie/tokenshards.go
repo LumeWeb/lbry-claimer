@@ -1,18 +1,9 @@
 package trie
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io/fs"
-	"os"
+	"cmp"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -67,34 +58,6 @@ type TokenPointer struct {
 	Height  int64  `json:"height"`
 }
 
-// tokenShardHeader is the first line of every slot file: it describes the body
-// that follows, so a reader verifies a slot from the file alone without fetching
-// any index that grows with the slot count. SHA256 covers the body bytes exactly;
-// Count is the number of pointer rows in the body.
-type tokenShardHeader struct {
-	Count  int    `json:"count"`
-	SHA256 string `json:"sha256"`
-}
-
-// TokenShardsManifest binds the shard set to the checkpoint it was derived from,
-// so a restart can tell whether the shards match the trie state on disk. Bits
-// records the slot count actually used, which makes the layout self-describing:
-// LookupToken resolves a token with the manifest's bits rather than a hardcoded
-// count. Count is the number of pointer rows and Slots the number of occupied
-// slots. The manifest carries no per-slot index -- each slot file describes
-// itself -- so a lookup fetches this small manifest and one slot, never an index
-// sized by the slot count. The writer's skip decisions live in a state file
-// beside it, which only the daemon reads.
-type TokenShardsManifest struct {
-	Format     string `json:"format"`
-	Height     int64  `json:"height"`
-	TrieHeight int64  `json:"trie_height"`
-	TipHash    string `json:"tip_hash"`
-	Bits       int    `json:"bits"`
-	Count      int    `json:"count"`
-	Slots      int    `json:"slots"`
-}
-
 // TokenShardsDir and TokenShardsManifestPath are where the sharded token view
 // lives inside a trie directory, beside the content shards. Slot files sit in
 // their own subdirectory; neither the directory nor the manifest name parses as
@@ -104,21 +67,24 @@ func TokenShardsManifestPath(dir string) string {
 	return filepath.Join(dir, tokenShardsManifestName)
 }
 
-// tokenShardsStatePath is the writer-side file beside the manifest recording
-// each occupied slot's body sha256 from the last commit. Only the daemon reads
-// it; losing it costs one full rewrite of the shard set, never correctness.
-func tokenShardsStatePath(dir string) string {
-	return filepath.Join(dir, tokenShardsStateName)
-}
-
-// tokenSlot maps a token to one of 1<<bits slots by hashing the pinned domain
-// together with the token string. The mask is an untyped constant so bits=16
-// fills all sixteen bits of the word read from the digest. Placement keys on the
-// token alone, and its domain differs from every other view's, so the views
-// place their keys independently.
-func tokenSlot(token string, bits int) int {
-	h := sha256.Sum256([]byte(tokenShardDomain + token))
-	return int(binary.BigEndian.Uint16(h[:]) & uint16(1<<uint(bits)-1))
+// tokenShardView configures the shared shard primitives for the token view. Its
+// identities are pinned by TestCommitmentIdentities; the state file beside the
+// manifest records each occupied slot's body sha256 from the last commit, and
+// only the daemon reads it.
+func tokenShardView(dir string) shardView {
+	return shardView{
+		viewName: "token",
+		noun:     "token",
+		rowLabel: "token pointer",
+		domain:   tokenShardDomain,
+		bits:     tokenShardBits,
+		format:   TokenShardsFormat,
+		dir:      dir,
+		shardDir: TokenShardsDir(dir),
+		manifest: TokenShardsManifestPath(dir),
+		state:    filepath.Join(dir, tokenShardsStateName),
+		temp:     tokenShardsTempPattern,
+	}
 }
 
 // WriteTokenShards writes the token view as one file per occupied slot plus its
@@ -133,10 +99,11 @@ func tokenSlot(token string, bits int) int {
 // name, and claim id keeping the newest height, then capped per token, and
 // sorted, so a rewrite of unchanged coverage commits identical bytes. An
 // unchanged slot keeps the file already on disk instead; a slot whose last row
-// left is pruned. The manifest is written last so it commits to every slot's
-// sha256; each write is atomic, so a crash never leaves a half-written shard set
+// left is pruned. The commit runs through the shared shard primitives in
+// shardstore.go: the state file and the manifest are written after the slot
+// files, each write atomic, so a crash never leaves a half-written shard set
 // behind a bound manifest.
-func WriteTokenShards(dir string, events []chain.Event, height, trieHeight int64, tipHash string) (*TokenShardsManifest, error) {
+func WriteTokenShards(dir string, events []chain.Event, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
 	s := NewTokenShardSet()
 	s.Add(TokenRowsFrom(events))
 	return s.Write(dir, height, trieHeight, tipHash)
@@ -331,11 +298,7 @@ func NewTokenShardSet() *TokenShardSet {
 // collapses to one pointer there too, at the newer height. An empty add touches
 // nothing.
 func (s *TokenShardSet) Add(rows []TokenPointer) {
-	fresh := make(map[int][]TokenPointer, len(rows))
-	for _, row := range rows {
-		slot := tokenSlot(row.Token, tokenShardBits)
-		fresh[slot] = append(fresh[slot], row)
-	}
+	fresh := groupShards(rows, tokenShardDomain, tokenShardBits, func(p TokenPointer) string { return p.Token })
 	for slot, batch := range fresh {
 		sort.Slice(batch, func(i, j int) bool { return lessTokenPointer(batch[i], batch[j]) })
 		batch = foldTokenRows(batch)
@@ -391,300 +354,59 @@ func mergeTokenBuffers(old, fresh []TokenPointer) []TokenPointer {
 // keys order exactly as the canonical row order does; equal keys differ only in
 // height, which is what the merge collapses on.
 func compareTokenKeys(a, b TokenPointer) int {
-	if a.Token != b.Token {
-		if a.Token < b.Token {
-			return -1
-		}
-		return 1
+	if c := cmp.Compare(a.Token, b.Token); c != 0 {
+		return c
 	}
-	if a.Name != b.Name {
-		if a.Name < b.Name {
-			return -1
-		}
-		return 1
+	if c := cmp.Compare(a.Name, b.Name); c != 0 {
+		return c
 	}
-	if a.ClaimID != b.ClaimID {
-		if a.ClaimID < b.ClaimID {
-			return -1
-		}
-		return 1
-	}
-	return 0
+	return cmp.Compare(a.ClaimID, b.ClaimID)
 }
 
-// Write commits the set into dir bound to height, trieHeight, and tipHash: one
-// self-describing file per occupied slot plus the small manifest, written last so
-// a bound manifest always has its slots behind it. Each slot file leads with a
-// header line carrying the body's sha256 and row count, so a reader verifies a
-// slot from the file alone; the manifest holds no per-slot index. Only dirty
-// slots are marshalled and digested. A clean slot whose file is on disk keeps it
-// as-is, tampered files included -- an unchanged rewrite never repairs them; they
-// fail loudly at lookup until their content changes or the view rebuilds, the
-// same contract the other shard views keep. A missing file is rewritten even when
-// the state's recorded sha256 still matches. A slot whose last row left is
-// pruned; only files matching this writer's own naming are removed. The state
-// file records every occupied slot's body sha256 for the next commit's skip
-// decisions. Every write is atomic, so a crash never leaves a half-written shard
-// set behind a bound manifest, and the dirty flags clear only once the manifest
-// commits.
-func (s *TokenShardSet) Write(dir string, height, trieHeight int64, tipHash string) (*TokenShardsManifest, error) {
-	slots := make([]int, 0, len(s.slots))
-	for slot := range s.slots {
-		slots = append(slots, slot)
-	}
-	sort.Ints(slots)
-
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(TokenShardsDir(dir), 0o755); err != nil {
-		return nil, err
-	}
-
-	count := 0
-	for _, rows := range s.slots {
-		count += len(rows)
-	}
-	// The previous state lets a clean slot keep the file already on disk and a
-	// dirty slot with identical bytes skip its write instead of committing them
-	// again.
-	prev := loadTokenShardState(dir)
-	state := make(map[int]string, len(slots))
-
-	for _, slot := range slots {
-		rows := s.slots[slot]
-		file := tokenShardFileName(slot)
-		path := filepath.Join(TokenShardsDir(dir), file)
-		if !s.dirty[slot] {
-			if _, ok := prev[slot]; ok {
-				if _, err := os.Stat(path); err == nil {
-					state[slot] = prev[slot]
-					continue
-				}
-			}
-		}
-		var body bytes.Buffer
-		for _, row := range rows {
-			line, err := json.Marshal(row)
-			if err != nil {
-				return nil, fmt.Errorf("marshal token pointer %q: %w", row.Token, err)
-			}
-			body.Write(line)
-			body.WriteByte('\n')
-		}
-		data := body.Bytes()
-		sum := sha256.Sum256(data)
-		sha := hex.EncodeToString(sum[:])
-		header, err := json.Marshal(tokenShardHeader{Count: len(rows), SHA256: sha})
-		if err != nil {
-			return nil, fmt.Errorf("marshal token shard header: %w", err)
-		}
-		full := make([]byte, 0, len(header)+1+len(data))
-		full = append(full, header...)
-		full = append(full, '\n')
-		full = append(full, data...)
-		// Slot files are written atomically, so a crash cannot leave a partial
-		// one behind; when the state records this slot's sha256 and the file is
-		// present, the existing file already commits identical bytes -- including
-		// a tampered one an unchanged rewrite must not repair.
-		if old, ok := prev[slot]; ok && old == sha {
-			if _, err := os.Stat(path); err == nil {
-				state[slot] = sha
-				continue
-			}
-		}
-		if err := writeFileAtomic(path, full, tokenShardsTempPattern); err != nil {
-			return nil, err
-		}
-		state[slot] = sha
-	}
-
-	// A slot whose last pointer row left must not keep a file. Prune every slot
-	// file absent from the new occupied set so the directory holds exactly one
-	// file per occupied slot after this write. Only files matching this writer's
-	// own naming are removed; temporary files and anything else are left alone.
-	keep := make(map[int]bool, len(slots))
-	for _, slot := range slots {
-		keep[slot] = true
-	}
-	entries, err := os.ReadDir(TokenShardsDir(dir))
+// Write commits the set into dir bound to height, trieHeight, and tipHash
+// through the shared shard primitives in shardstore.go: one self-describing file
+// per occupied slot, the state file recording every occupied slot's body sha256,
+// and the slim manifest last. Only dirty slots are marshalled and digested; a
+// clean slot whose file is on disk keeps it as-is, tampered files included -- an
+// unchanged rewrite never repairs them. The dirty flags clear only once the
+// commit succeeds.
+func (s *TokenShardSet) Write(dir string, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	m, err := commitShards(tokenShardView(dir), s.slots, s.dirty, height, trieHeight, tipHash, func(p TokenPointer) string {
+		return p.Token
+	})
 	if err != nil {
-		return nil, err
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		slot, ok := parseTokenShardName(e.Name())
-		if !ok || keep[slot] {
-			continue
-		}
-		if err := os.Remove(filepath.Join(TokenShardsDir(dir), e.Name())); err != nil {
-			return nil, fmt.Errorf("prune stale token shard %q: %w", e.Name(), err)
-		}
-	}
-
-	sd, err := json.Marshal(state)
-	if err != nil {
-		return nil, fmt.Errorf("marshal token shard state: %w", err)
-	}
-	if err := writeFileAtomic(tokenShardsStatePath(dir), sd, tokenShardsTempPattern); err != nil {
-		return nil, err
-	}
-
-	m := TokenShardsManifest{
-		Format:     TokenShardsFormat,
-		Height:     height,
-		TrieHeight: trieHeight,
-		TipHash:    tipHash,
-		Bits:       tokenShardBits,
-		Count:      count,
-		Slots:      len(slots),
-	}
-	md, err := json.Marshal(m)
-	if err != nil {
-		return nil, fmt.Errorf("marshal token shards manifest: %w", err)
-	}
-	if err := writeFileAtomic(TokenShardsManifestPath(dir), md, tokenShardsTempPattern); err != nil {
 		return nil, err
 	}
 	s.dirty = make(map[int]bool)
-	return &m, nil
-}
-
-// tokenShardFileName names one slot file. The token view's slot count needs five
-// digits, the same width as the entity and content views; each view owns its own
-// file shape and directory.
-func tokenShardFileName(slot int) string { return fmt.Sprintf("%05d.jsonl", slot) }
-
-// parseTokenShardName reports whether name is this writer's slot file for slot.
-// It accepts exactly the five-digit .jsonl shape tokenShardFileName produces, so
-// temporary files and anything else in the directory are never matched.
-func parseTokenShardName(name string) (int, bool) {
-	base := strings.TrimSuffix(name, ".jsonl")
-	if base == name || len(base) != 5 {
-		return 0, false
-	}
-	for i := 0; i < len(base); i++ {
-		if base[i] < '0' || base[i] > '9' {
-			return 0, false
-		}
-	}
-	slot, err := strconv.Atoi(base)
-	if err != nil || slot < 0 || slot >= 1<<tokenShardBits {
-		return 0, false
-	}
-	return slot, true
-}
-
-// loadTokenShardState reads the writer-side state file in dir and returns each
-// occupied slot's recorded body sha256, or nil when there is nothing usable to
-// compare against: a missing, unreadable, or malformed state file. Losing it
-// costs one full rewrite of the shard set, never correctness -- every slot then
-// simply commits its bytes again.
-func loadTokenShardState(dir string) map[int]string {
-	md, err := os.ReadFile(tokenShardsStatePath(dir))
-	if err != nil {
-		return nil
-	}
-	var raw map[string]string
-	if err := json.Unmarshal(md, &raw); err != nil {
-		return nil
-	}
-	out := make(map[int]string, len(raw))
-	for k, v := range raw {
-		slot, err := strconv.Atoi(k)
-		if err != nil || slot < 0 || slot >= 1<<tokenShardBits {
-			return nil
-		}
-		out[slot] = v
-	}
-	return out
+	return m, nil
 }
 
 // TokenShardsBound reports whether the sharded token view in dir is bound to the
 // given checkpoint state: its manifest matches height, trieHeight, and tipHash.
-// Like the other shard bounds it does not re-hash slot files -- that would read
-// every shard on every start; LookupToken verifies each slot's sha256 when a
-// reader fetches it instead. A missing or stale manifest is not bound; the daemon
-// rebuilds rather than fails. The daemon never reads shard rows back, so nothing
-// decodes them here.
+// Like the other shard bounds it reads only the manifest -- re-hashing slot
+// files would read every shard on every start; LookupToken verifies each slot
+// against its own header when a reader fetches it instead. A missing or stale
+// manifest is not bound; the daemon rebuilds rather than fails. The daemon never
+// reads shard rows back, so nothing decodes them here.
 func TokenShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
-	md, err := os.ReadFile(TokenShardsManifestPath(dir))
-	if err != nil {
-		return false
-	}
-	var m TokenShardsManifest
-	if err := json.Unmarshal(md, &m); err != nil {
-		return false
-	}
-	return m.Height == height && m.TrieHeight == trieHeight && m.TipHash == tipHash
+	return tokenShardView(dir).bound(height, trieHeight, tipHash)
 }
 
 // LookupToken returns every pointer for a token from the sharded token view in
-// dir: the slot's rows whose token matches, whichever claim carried it. It fetches
-// two small things -- the manifest, for format and bits, and the one slot file --
-// and verifies the slot from the file's own header line, so no index that grows
-// with the slot count is ever downloaded. The query is normalized the way
-// tokenKeys stores keys -- lowercased and trimmed -- so a case- or padding-varied
-// query resolves to the stored key instead of silently missing it. A token with
-// no pointer -- its slot is
-// empty, holds no matching row, or has no file on disk -- returns nil and no
-// error: readers see no pointer rather than a stale one; the daemon rebuilds an
-// inconsistent view from verified coverage. An error means the shard state is
-// missing, unreadable, or tampered with; a slot file whose body does not hash to
-// its header's sha256, or whose rows disagree with its header's count, is never
-// trusted.
+// dir: the slot's rows whose token matches, whichever claim carried it. The query
+// is normalized the way tokenKeys stores keys -- lowercased and trimmed -- so a
+// case- or padding-varied query resolves to the stored key instead of silently
+// missing it. Resolution runs through the shared lookup in shardstore.go: the
+// manifest, for format and bits, and the one slot file the token hashes to, which
+// is verified against its own header line, so no index that grows with the slot
+// count is ever downloaded. A token with no pointer -- its slot is empty, holds
+// no matching row, or has no file on disk -- returns nil and no error: readers
+// see no pointer rather than a stale one; the daemon rebuilds an inconsistent
+// view from verified coverage. An error means the shard state is missing,
+// unreadable, or tampered with.
 func LookupToken(dir, token string) ([]TokenPointer, error) {
-	md, err := os.ReadFile(TokenShardsManifestPath(dir))
-	if err != nil {
-		return nil, err
-	}
-	var m TokenShardsManifest
-	if err := json.Unmarshal(md, &m); err != nil {
-		return nil, fmt.Errorf("decode token shards manifest: %w", err)
-	}
-	if m.Format != TokenShardsFormat || m.Bits != tokenShardBits {
-		return nil, fmt.Errorf("token shards manifest format %q bits %d, want %q with %d bits", m.Format, m.Bits, TokenShardsFormat, tokenShardBits)
-	}
 	key := strings.ToLower(strings.TrimSpace(token))
-	slot := tokenSlot(key, m.Bits)
-	file := tokenShardFileName(slot)
-	data, err := os.ReadFile(filepath.Join(TokenShardsDir(dir), file))
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	split := bytes.IndexByte(data, '\n')
-	if split < 0 {
-		return nil, fmt.Errorf("token shard %s has no self-descriptor line", file)
-	}
-	var header tokenShardHeader
-	if err := json.Unmarshal(data[:split], &header); err != nil {
-		return nil, fmt.Errorf("decode token shard %s header: %w", file, err)
-	}
-	body := data[split+1:]
-	sum := sha256.Sum256(body)
-	if got := hex.EncodeToString(sum[:]); got != header.SHA256 {
-		return nil, fmt.Errorf("token shard %s hashes to %s, its header says %s", file, got, header.SHA256)
-	}
-	var found []TokenPointer
-	count := 0
-	dec := json.NewDecoder(bytes.NewReader(body))
-	for dec.More() {
-		var p TokenPointer
-		if err := dec.Decode(&p); err != nil {
-			return nil, fmt.Errorf("decode token pointer row: %w", err)
-		}
-		count++
-		if p.Token == key {
-			found = append(found, p)
-		}
-	}
-	if count != header.Count {
-		return nil, fmt.Errorf("token shard %s holds %d rows, its header says %d", file, count, header.Count)
-	}
-	return found, nil
+	return lookupShards[TokenPointer](tokenShardView(dir), key, func(p TokenPointer, k string) bool {
+		return p.Token == k
+	})
 }

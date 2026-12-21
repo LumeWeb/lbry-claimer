@@ -3,8 +3,6 @@ package daemon
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -37,6 +35,24 @@ func fixtureConfig(t *testing.T) *config.Config {
 	cfg.Scan.Verify = true
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
 	return cfg
+}
+
+// countShardFiles counts the shard files in dir: directories and dot-prefixed
+// transient writer temps are not shards. Under the slim manifest, occupancy is
+// read from the directory itself.
+func countShardFiles(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, e := range entries {
+		if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			count++
+		}
+	}
+	return count
 }
 
 func TestRunWritesVerifiedRanges(t *testing.T) {
@@ -1123,7 +1139,7 @@ func TestRunWritesWinnerShards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read winners shards manifest: %v", err)
 	}
-	var m trie.WinnersShardsManifest
+	var m trie.ShardManifest
 	if err := json.Unmarshal(md, &m); err != nil {
 		t.Fatalf("decode winners shards manifest: %v", err)
 	}
@@ -1155,28 +1171,11 @@ func TestRunWritesWinnerShards(t *testing.T) {
 		}
 	}
 
-	// Slot files exist exactly where the manifest lists them, and each hashes to
-	// its entry.
-	listed := make(map[int]bool, len(m.Slots))
-	for _, s := range m.Slots {
-		listed[s.Slot] = true
-		data, err := os.ReadFile(filepath.Join(trie.WinnersShardsDir(trieDir), s.File))
-		if err != nil {
-			t.Fatalf("read shard %s: %v", s.File, err)
-		}
-		sum := sha256.Sum256(data)
-		if got := hex.EncodeToString(sum[:]); got != s.SHA256 {
-			t.Errorf("shard %s hashes to %s, manifest says %s", s.File, got, s.SHA256)
-		}
-	}
-	for slot := 0; slot < 1<<uint(m.Bits); slot++ {
-		_, err := os.Stat(filepath.Join(trie.WinnersShardsDir(trieDir), fmt.Sprintf("%04d.jsonl", slot)))
-		if listed[slot] && err != nil {
-			t.Errorf("listed slot %d has no file", slot)
-		}
-		if !listed[slot] && err == nil {
-			t.Errorf("unlisted slot %d has a file", slot)
-		}
+	// One shard file per occupied slot: the slim manifest carries no per-slot
+	// list, so occupancy is read from the directory and must match the count.
+	// The lookup loop above already verified every slot file against its own header.
+	if got := countShardFiles(t, trie.WinnersShardsDir(trieDir)); got != m.Slots {
+		t.Errorf("winner shard files = %d, manifest slots = %d", got, m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from
@@ -1264,7 +1263,7 @@ func TestRunWritesEntityShards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read entity shards manifest: %v", err)
 	}
-	var m trie.EntityShardsManifest
+	var m trie.ShardManifest
 	if err := json.Unmarshal(md, &m); err != nil {
 		t.Fatalf("decode entity shards manifest: %v", err)
 	}
@@ -1304,33 +1303,11 @@ func TestRunWritesEntityShards(t *testing.T) {
 		}
 	}
 
-	// Slot files exist exactly where the manifest lists them and each hashes to
-	// its entry. The directory is walked instead of slot names guessed, so the
-	// test never hardcodes the writer's file naming; dot-prefixed entries are
-	// transient writer temps, not shards.
-	listed := make(map[string]bool, len(m.Slots))
-	for _, s := range m.Slots {
-		listed[s.File] = true
-		data, err := os.ReadFile(filepath.Join(trie.EntityShardsDir(trieDir), s.File))
-		if err != nil {
-			t.Fatalf("read shard %s: %v", s.File, err)
-		}
-		sum := sha256.Sum256(data)
-		if got := hex.EncodeToString(sum[:]); got != s.SHA256 {
-			t.Errorf("shard %s hashes to %s, manifest says %s", s.File, got, s.SHA256)
-		}
-	}
-	entries, err := os.ReadDir(trie.EntityShardsDir(trieDir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		if !listed[e.Name()] {
-			t.Errorf("unlisted file %s survives in the shards directory", e.Name())
-		}
+	// One shard file per occupied slot: the slim manifest carries no per-slot
+	// list, so occupancy is read from the directory and must match the count.
+	// The lookup loop above already verified every slot file against its own header.
+	if got := countShardFiles(t, trie.EntityShardsDir(trieDir)); got != m.Slots {
+		t.Errorf("entity shard files = %d, manifest slots = %d", got, m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from
@@ -1366,13 +1343,6 @@ const (
 	contentRows        = 7
 )
 
-// TestRunWritesContentShards runs the daemon over the spends fixture and pins
-// that the sharded content view lands in the trie directory: bound to the last
-// checkpoint, every pointer the fixture's claim values declare reachable
-// through LookupContent, no file surviving for an unlisted slot, and a rebuild
-// when the shard manifest is deleted. The rebuild also proves seed() refills
-// raw values from each range's values.bin -- event rows do not carry them, so
-// without the refill the rebuilt shards would be empty.
 // TestRunContentShardsStepBoundaryEquivalence runs the same fixture at two range
 // depths -- a single range and several -- and compares the content shard bytes
 // each run commits. Folding a range's rows into the cached set must land on
@@ -1386,7 +1356,7 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 	}
 	defer func() { _ = lv.Close() }()
 
-	shardsAt := func(depth int64) (string, trie.ContentShardsManifest) {
+	shardsAt := func(depth int64) (string, *trie.ShardManifest) {
 		t.Helper()
 		cfg := fixtureConfig(t)
 		cfg.Source.Dir = spendsDir
@@ -1421,11 +1391,11 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read content shards manifest: %v", err)
 		}
-		var m trie.ContentShardsManifest
+		var m trie.ShardManifest
 		if err := json.Unmarshal(md, &m); err != nil {
 			t.Fatalf("decode content shards manifest: %v", err)
 		}
-		return cfg.Scan.DataDir, m
+		return cfg.Scan.DataDir, &m
 	}
 
 	singleDir, singleM := shardsAt(spendsTip - spendsFrom + 1) // one range: cold derivation
@@ -1471,6 +1441,14 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 	}
 }
 
+// TestRunWritesContentShards runs the daemon over the spends fixture and pins
+// that the sharded content view lands in the trie directory: bound to the last
+// checkpoint, every pointer the fixture's claim values declare reachable
+// through LookupContent, one shard file per occupied slot matching the
+// manifest's slot count, and a rebuild when the shard manifest is deleted. The
+// rebuild also proves seed() refills raw values from each range's values.bin --
+// event rows do not carry them, so without the refill the rebuilt shards would
+// be empty.
 func TestRunWritesContentShards(t *testing.T) {
 	cfg := fixtureConfig(t)
 	cfg.Source.Dir = spendsDir
@@ -1526,7 +1504,7 @@ func TestRunWritesContentShards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read content shards manifest: %v", err)
 	}
-	var m trie.ContentShardsManifest
+	var m trie.ShardManifest
 	if err := json.Unmarshal(md, &m); err != nil {
 		t.Fatalf("decode content shards manifest: %v", err)
 	}
@@ -1563,19 +1541,10 @@ func TestRunWritesContentShards(t *testing.T) {
 		t.Errorf("LookupContent(unknown hash) = (%+v, %v), want no pointers", got, err)
 	}
 
-	// Slot files exist exactly where the manifest lists them.
-	listed := make(map[int]bool, len(m.Slots))
-	for _, s := range m.Slots {
-		listed[s.Slot] = true
-	}
-	for slot := 0; slot < 1<<uint(m.Bits); slot++ {
-		_, err := os.Stat(filepath.Join(trie.ContentShardsDir(trieDir), fmt.Sprintf("%05d.jsonl", slot)))
-		if listed[slot] && err != nil {
-			t.Errorf("listed slot %d has no file", slot)
-		}
-		if !listed[slot] && err == nil {
-			t.Errorf("unlisted slot %d has a file", slot)
-		}
+	// One shard file per occupied slot: the slim manifest carries no per-slot
+	// list, so occupancy is read from the directory and must match the count.
+	if got := countShardFiles(t, trie.ContentShardsDir(trieDir)); got != m.Slots {
+		t.Errorf("content shard files = %d, manifest slots = %d", got, m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from
