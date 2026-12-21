@@ -86,6 +86,13 @@ mapping a content hash to the claim that declares it, derived from each range's
 raw claim values in `values.bin`, rewritten after each range's checkpoint and
 bound to the same triple; `trie.LookupContent` verifies each slot's sha256 on
 fetch.
+`trie.TokenShardsDir` and
+`trie.TokenShardsManifestPath` own the token view the same way: pointer rows
+mapping an indexed word or tag -- title tokens and whole tags, lowercased and
+trimmed -- to the claim that carries it, capped per token to its newest entries,
+derived from each range's raw claim values in `values.bin`, rewritten after each
+range's checkpoint and bound to the same triple; `trie.LookupToken` verifies
+each slot's sha256 on fetch.
 
 **Structs.** Keep only fields something reads.
 
@@ -96,7 +103,8 @@ three view domains in `internal/index` follow the same rule, as do
 the entities domain, and `trie.WinnersShardsFormat` and the winners-shards
 domain that also pins slot placement, and `trie.EntityShardsFormat` and the
 entities-shards domain, and `trie.ContentShardsFormat` and the content-shards
-domain that also pins slot placement.
+domain that also pins slot placement, and `trie.TokenShardsFormat` and the
+token-shards domain that also pins slot placement.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
 index already written, so change it only with the user's approval. The same
 applies to the wire User-Agent.

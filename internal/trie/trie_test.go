@@ -351,6 +351,15 @@ func TestCommitmentIdentities(t *testing.T) {
 	if !strings.HasPrefix(contentShardDomain, "lbry-content/") {
 		t.Errorf("content shards domain %q left the project namespace", contentShardDomain)
 	}
+	if TokenShardsFormat != "lbry-token-shards/1" {
+		t.Errorf("TokenShardsFormat = %q, want lbry-token-shards/1", TokenShardsFormat)
+	}
+	if tokenShardDomain != "lbry-token/shards/1\n" {
+		t.Errorf("tokenShardDomain = %q, want lbry-token/shards/1\n", tokenShardDomain)
+	}
+	if !strings.HasPrefix(tokenShardDomain, "lbry-token/") {
+		t.Errorf("token shards domain %q left the project namespace", tokenShardDomain)
+	}
 }
 
 // TestWriteWinnersRoundTrip pins that a written winners file loads back with
