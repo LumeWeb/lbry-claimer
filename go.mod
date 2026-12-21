@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/avast/retry-go/v5 v5.0.0
+	github.com/btcsuite/btcd v0.0.0-20190824003749-130ea5bddde3
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/golang/protobuf v1.5.4
 	github.com/knadh/koanf/parsers/yaml v1.1.1
