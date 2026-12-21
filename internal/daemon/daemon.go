@@ -46,6 +46,11 @@ type Runner struct {
 	// that range's rows, so a checkpoint commits only the slots those rows touch
 	// instead of re-processing the whole view.
 	tokenShards *trie.TokenShardSet
+	// channelShards accumulates the item rows per slot over every verified event:
+	// startup seeds it from the coverage and each range adds only that range's
+	// rows, so a checkpoint commits only the slots those rows touch. Only the
+	// signed era carries a channel linkage; earlier eras add nothing.
+	channelShards *trie.ChannelShardSet
 	// ct is the claim trie committed to after each range; ext tracks the
 	// unspent claim outputs its extractor needs across restarts. Both are set
 	// by openTrie before the scan loop starts.
@@ -129,6 +134,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	// and every later step adds only its own range's rows.
 	r.tokenShards = trie.NewTokenShardSet()
 	r.tokenShards.Add(trie.TokenRowsFrom(r.events))
+	// The channel directory indexes items by the channel claim ID their signed
+	// envelopes carry, so it seeds from the same verified events. Pre-envelope-era
+	// values name no channel; they contribute no rows here.
+	r.channelShards = trie.NewChannelShardSet()
+	r.channelShards.Add(trie.ChannelRowsFrom(r.events))
 	// Register the close before openTrie: a failure inside openTrie can leave
 	// an opened claim trie behind, and without the defer its repositories stay
 	// held.
@@ -156,6 +166,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	if err := r.reconcileTokenShards(ranges); err != nil {
+		return err
+	}
+	if err := r.reconcileChannelShards(ranges); err != nil {
 		return err
 	}
 	r.log.Info("daemon started",
@@ -381,6 +394,16 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	r.tokenShards.Add(trie.TokenRowsFrom(res.Events))
 	if _, err := r.writeTokenShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write token shards: %w", errTrieCommit, err)
+	}
+	// The channel directory lists a channel's items by the channel claim ID its
+	// signed values carry, so readers can walk a channel without scanning names.
+	// This range's rows join the cached slot set here -- hashed once, at the only
+	// durability boundary -- and the commit rewrites only the slots those rows
+	// touch; a failure here is fatal like the rest of the commit window. Only the
+	// signed era contributes: pre-envelope values name no channel.
+	r.channelShards.Add(trie.ChannelRowsFrom(res.Events))
+	if _, err := r.writeChannelShards(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write channel shards: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -824,6 +847,28 @@ func (r *Runner) reconcileTokenShards(ranges []scan.Range) error {
 	return err
 }
 
+// reconcileChannelShards makes the sharded channel view match the checkpoint on
+// disk before the loop starts. When the shard manifest is bound to the current
+// checkpoint it is left as-is; when it is missing or stale the shards are
+// committed from the slot set seeded from every verified event at startup --
+// whose raw values seed() refilled from each range's values.bin -- so an idle
+// daemon still exports them. A cold start has neither state nor coverage to
+// reconcile against; its first range write produces the shards.
+func (r *Runner) reconcileChannelShards(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
+	}
+	dir := trie.Dir(r.cfg.Scan.DataDir)
+	if trie.ChannelShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("channel shards state unusable; rebuilding from verified coverage")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeChannelShards(last.To, last.Manifest.TipHash)
+	return err
+}
+
 // writeTokenShards commits the cached token slot set bound to the given checkpoint
 // state. Callers sit at a durability boundary: after a range's rows have joined
 // the set and its checkpoint saved, or after a reconcile committed the seeded
@@ -835,5 +880,19 @@ func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.ShardMani
 		return nil, fmt.Errorf("write token shards: %w", err)
 	}
 	r.log.Info("token shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// writeChannelShards commits the cached slot set bound to the given checkpoint
+// state. Callers sit at a durability boundary: after a range's rows have joined
+// the set and its checkpoint saved, or after a reconcile committed the seeded
+// coverage. Only the slots the set marks dirty are re-committed; the rest keep
+// the files already on disk.
+func (r *Runner) writeChannelShards(height int64, tipHash string) (*trie.ShardManifest, error) {
+	m, err := r.channelShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write channel shards: %w", err)
+	}
+	r.log.Info("channel shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
