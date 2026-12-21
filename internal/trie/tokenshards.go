@@ -556,7 +556,10 @@ func TokenShardsBound(dir string, height, trieHeight int64, tipHash string) bool
 // dir: the slot's rows whose token matches, whichever claim carried it. It fetches
 // two small things -- the manifest, for format and bits, and the one slot file --
 // and verifies the slot from the file's own header line, so no index that grows
-// with the slot count is ever downloaded. A token with no pointer -- its slot is
+// with the slot count is ever downloaded. The query is normalized the way
+// tokenKeys stores keys -- lowercased and trimmed -- so a case- or padding-varied
+// query resolves to the stored key instead of silently missing it. A token with
+// no pointer -- its slot is
 // empty, holds no matching row, or has no file on disk -- returns nil and no
 // error: readers see no pointer rather than a stale one; the daemon rebuilds an
 // inconsistent view from verified coverage. An error means the shard state is
@@ -575,7 +578,8 @@ func LookupToken(dir, token string) ([]TokenPointer, error) {
 	if m.Format != TokenShardsFormat || m.Bits != tokenShardBits {
 		return nil, fmt.Errorf("token shards manifest format %q bits %d, want %q with %d bits", m.Format, m.Bits, TokenShardsFormat, tokenShardBits)
 	}
-	slot := tokenSlot(token, m.Bits)
+	key := strings.ToLower(strings.TrimSpace(token))
+	slot := tokenSlot(key, m.Bits)
 	file := tokenShardFileName(slot)
 	data, err := os.ReadFile(filepath.Join(TokenShardsDir(dir), file))
 	if err != nil {
@@ -606,7 +610,7 @@ func LookupToken(dir, token string) ([]TokenPointer, error) {
 			return nil, fmt.Errorf("decode token pointer row: %w", err)
 		}
 		count++
-		if p.Token == token {
+		if p.Token == key {
 			found = append(found, p)
 		}
 	}

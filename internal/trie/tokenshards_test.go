@@ -496,6 +496,33 @@ func TestLookupToken(t *testing.T) {
 
 // TestTokenShardsBound pins the binding check the daemon reconciles against:
 // bound only to the exact checkpoint triple, and false for a missing view.
+// TestLookupTokenNormalizesQuery pins that a query is normalized the way
+// tokenKeys stores keys -- lowercased and trimmed -- so case- or padding-varied
+// queries resolve to stored keys instead of silently missing them. The value
+// carries "Story" as a tag and "story" as a title word; both collapse to one
+// stored key, which every query variant below must find.
+func TestLookupTokenNormalizesQuery(t *testing.T) {
+	events := []chain.Event{
+		{Height: 1, Op: opClaimName, Name: "alpha", ClaimID: "c1", Value: v2Value("Twinkle Story", "Story")},
+	}
+	dir := filepath.Join(t.TempDir(), "trie")
+	if _, err := WriteTokenShards(dir, events, 10, 1, "tip-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, query := range []string{"story", "Story", " STORY ", "\tstory\n"} {
+		got, err := LookupToken(dir, query)
+		if err != nil || len(got) != 1 || got[0].Name != "alpha" || got[0].ClaimID != "c1" {
+			t.Errorf("LookupToken(%q) = (%+v, %v), want the alpha pointer", query, got, err)
+		}
+	}
+
+	// A token that genuinely has no pointer still reads as empty, not an error.
+	if got, err := LookupToken(dir, "absent"); err != nil || len(got) != 0 {
+		t.Errorf("LookupToken(absent) = (%+v, %v), want no pointers", got, err)
+	}
+}
+
 func TestTokenShardsBound(t *testing.T) {
 	events := []chain.Event{
 		{Height: 1, Op: opClaimName, Name: "alpha", ClaimID: "c1", Value: v2Value("Bound Term")},
