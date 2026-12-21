@@ -10,12 +10,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/claim"
 )
 
-const (
-	channelShardsDirName      = "channel-shards"
-	channelShardsManifestName = "channel-shards-manifest.json"
-	channelShardsStateName    = "channel-shards-state.json"
-	channelShardsTempPattern  = ".claimer-channel-shards-*"
-)
+var channelShardNames = newShardScheme("channel")
 
 // ChannelShardsFormat is written into every channel shards manifest. Like the
 // range, index, winners, entities, winners shards, entity shards, content
@@ -59,9 +54,9 @@ type ChannelPointer struct {
 // view lives inside a trie directory, beside the token shards. Slot files sit
 // in their own subdirectory; neither the directory nor the manifest name parses
 // as a range, so the range walk skips them with the rest of the trie state.
-func ChannelShardsDir(dir string) string { return filepath.Join(dir, channelShardsDirName) }
+func ChannelShardsDir(dir string) string { return filepath.Join(dir, channelShardNames.dirName) }
 func ChannelShardsManifestPath(dir string) string {
-	return filepath.Join(dir, channelShardsManifestName)
+	return filepath.Join(dir, channelShardNames.manifestName)
 }
 
 // channelShardView configures the shared shard primitives for the channel view.
@@ -79,8 +74,8 @@ func channelShardView(dir string) shardView {
 		dir:      dir,
 		shardDir: ChannelShardsDir(dir),
 		manifest: ChannelShardsManifestPath(dir),
-		state:    filepath.Join(dir, channelShardsStateName),
-		temp:     channelShardsTempPattern,
+		state:    filepath.Join(dir, channelShardNames.stateName),
+		temp:     channelShardNames.tempPattern,
 	}
 }
 

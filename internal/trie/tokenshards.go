@@ -11,12 +11,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/claim"
 )
 
-const (
-	tokenShardsDirName      = "token-shards"
-	tokenShardsManifestName = "token-shards-manifest.json"
-	tokenShardsStateName    = "token-shards-state.json"
-	tokenShardsTempPattern  = ".claimer-token-shards-*"
-)
+var tokenShardNames = newShardScheme("token")
 
 // TokenShardsFormat is written into every token shards manifest. Like the range,
 // index, winners, entities, winners shards, entity shards, and content shards
@@ -62,9 +57,9 @@ type TokenPointer struct {
 // lives inside a trie directory, beside the content shards. Slot files sit in
 // their own subdirectory; neither the directory nor the manifest name parses as
 // a range, so the range walk skips them with the rest of the trie state.
-func TokenShardsDir(dir string) string { return filepath.Join(dir, tokenShardsDirName) }
+func TokenShardsDir(dir string) string { return filepath.Join(dir, tokenShardNames.dirName) }
 func TokenShardsManifestPath(dir string) string {
-	return filepath.Join(dir, tokenShardsManifestName)
+	return filepath.Join(dir, tokenShardNames.manifestName)
 }
 
 // tokenShardView configures the shared shard primitives for the token view. Its
@@ -82,8 +77,8 @@ func tokenShardView(dir string) shardView {
 		dir:      dir,
 		shardDir: TokenShardsDir(dir),
 		manifest: TokenShardsManifestPath(dir),
-		state:    filepath.Join(dir, tokenShardsStateName),
-		temp:     tokenShardsTempPattern,
+		state:    filepath.Join(dir, tokenShardNames.stateName),
+		temp:     tokenShardNames.tempPattern,
 	}
 }
 

@@ -325,6 +325,29 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 	return &m, nil
 }
 
+// shardScheme owns the on-disk naming scheme every shard view follows. A view
+// picks a key; the scheme spells the slot directory, the manifest beside it, the
+// state file recording rewritten slots, and the temp glob for in-flight writes.
+// No view repeats those spellings, so a new view cannot invent its own shape.
+// The name directory uses the key "name" and has no placement domain, which is
+// why each domain stays a per-view constant rather than living here.
+type shardScheme struct {
+	dirName      string
+	manifestName string
+	stateName    string
+	tempPattern  string
+}
+
+func newShardScheme(view string) shardScheme {
+	dir := view + "-shards"
+	return shardScheme{
+		dirName:      dir,
+		manifestName: dir + "-manifest.json",
+		stateName:    dir + "-state.json",
+		tempPattern:  ".claimer-" + dir + "-*",
+	}
+}
+
 // SlotSet is one sharded view's incremental buffers: rows accumulate per slot
 // across Add calls and Write commits only the slots a call touched, through the
 // shared primitives above. The view function, placement domain and width, slot

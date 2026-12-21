@@ -6,12 +6,7 @@ import (
 	"slices"
 )
 
-const (
-	winnersShardsDirName      = "winners-shards"
-	winnersShardsManifestName = "winners-shards-manifest.json"
-	winnersShardsStateName    = "winners-shards-state.json"
-	winnersShardsTempPattern  = ".claimer-winners-shards-*"
-)
+var winnersShardNames = newShardScheme("winners")
 
 // WinnersShardsFormat is written into every winners shards manifest. Like the
 // range, index, winners, and entities formats, changing it silently invalidates
@@ -34,9 +29,9 @@ const shardBits = 12
 // view lives inside a trie directory. Slot files sit in their own subdirectory;
 // neither the directory nor the manifest name parses as a range, so the range
 // walk skips them with the rest of the trie state.
-func WinnersShardsDir(dir string) string { return filepath.Join(dir, winnersShardsDirName) }
+func WinnersShardsDir(dir string) string { return filepath.Join(dir, winnersShardNames.dirName) }
 func WinnersShardsManifestPath(dir string) string {
-	return filepath.Join(dir, winnersShardsManifestName)
+	return filepath.Join(dir, winnersShardNames.manifestName)
 }
 
 // winnersShardView configures the shared shard primitives for the winner view.
@@ -54,8 +49,8 @@ func winnersShardView(dir string) shardView {
 		dir:      dir,
 		shardDir: WinnersShardsDir(dir),
 		manifest: WinnersShardsManifestPath(dir),
-		state:    filepath.Join(dir, winnersShardsStateName),
-		temp:     winnersShardsTempPattern,
+		state:    filepath.Join(dir, winnersShardNames.stateName),
+		temp:     winnersShardNames.tempPattern,
 	}
 }
 
