@@ -1,0 +1,226 @@
+package trie
+
+import (
+	"path/filepath"
+	"sort"
+
+	"go.lumeweb.com/lbry-claimer/internal/chain"
+	"go.lumeweb.com/lbry-claimer/internal/claim"
+)
+
+const (
+	channelShardsDirName      = "channel-shards"
+	channelShardsManifestName = "channel-shards-manifest.json"
+	channelShardsStateName    = "channel-shards-state.json"
+	channelShardsTempPattern  = ".claimer-channel-shards-*"
+)
+
+// ChannelShardsFormat is written into every channel shards manifest. Like the
+// range, index, winners, entities, winners shards, entity shards, content
+// shards, and token shards formats, changing it silently invalidates every
+// shard set already written; TestCommitmentIdentities pins it. The domain
+// separator below decides which slot a channel claim ID lands in, so it is
+// pinned by the same test: changing either identity moves every pointer to a
+// different slot.
+const (
+	ChannelShardsFormat = "lbry-channel-shards/1"
+	channelShardDomain  = "lbry-channel/shards/1\n"
+)
+
+// channelShardBits is the slot count of the sharded channel view:
+// 1<<channelShardBits slots. Inference from a stratified tip-window sample
+// (heights 2,249,024-2,249,323): 5,855 of 6,965 modern values are
+// channel-signed, across 962 distinct signing channels, one channel signing
+// 852 items -- a power law over persistent entities. Channels persist, so the
+// chain-wide distinct-channel count saturates far below the item count; at
+// 16,384 slots -- the entity and content precedent for high-cardinality keys
+// -- an occupied slot stays in the hundred-kilobyte class a reader fetches
+// whole at the inferred chain scale. Revisit with measurement once a full sync
+// lands.
+const channelShardBits = 14
+
+// ChannelPointer is one item entry of the channel view: a claim linked to a
+// channel by its signature envelope, with the height its signing value
+// arrived. Channel is the display-order hex claim ID of the signing channel --
+// the key a reader resolves from the winners view for an @name. The linkage
+// is what the envelope claims; recording it does not verify the signature
+// against the channel's public key. Readers list a channel's items from one
+// slot; Height lets them order by arrival.
+type ChannelPointer struct {
+	Channel string `json:"channel"`
+	ClaimID string `json:"claim_id"`
+	Name    string `json:"name"`
+	Height  int64  `json:"height"`
+}
+
+// ChannelShardsDir and ChannelShardsManifestPath are where the sharded channel
+// view lives inside a trie directory, beside the token shards. Slot files sit
+// in their own subdirectory; neither the directory nor the manifest name parses
+// as a range, so the range walk skips them with the rest of the trie state.
+func ChannelShardsDir(dir string) string { return filepath.Join(dir, channelShardsDirName) }
+func ChannelShardsManifestPath(dir string) string {
+	return filepath.Join(dir, channelShardsManifestName)
+}
+
+// channelShardView configures the shared shard primitives for the channel view.
+// Its identities are pinned by TestCommitmentIdentities; the state file beside
+// the manifest records each occupied slot's body sha256 from the last commit,
+// and only the daemon reads it.
+func channelShardView(dir string) shardView {
+	return shardView{
+		viewName: "channel",
+		noun:     "channel",
+		rowLabel: "channel pointer",
+		domain:   channelShardDomain,
+		bits:     channelShardBits,
+		format:   ChannelShardsFormat,
+		dir:      dir,
+		shardDir: ChannelShardsDir(dir),
+		manifest: ChannelShardsManifestPath(dir),
+		state:    filepath.Join(dir, channelShardsStateName),
+		temp:     channelShardsTempPattern,
+	}
+}
+
+// WriteChannelShards writes the channel view as one file per occupied slot plus
+// its manifest into dir, binding them to height, trieHeight, and tipHash. It is
+// the cold-path entry point: derive the rows from events in one pass, then
+// commit through a fresh set. The daemon holds a ChannelShardSet across its run
+// instead, adding each range's rows so a checkpoint commits only the slots those
+// rows touch. Only claim_name and update_claim events inside a signed-value
+// envelope carry a linkage; supports, spends, unsigned-era values, and malformed
+// values add nothing. Rows are sorted by channel, claim id, and height, with one
+// row kept per item -- the newest declaration wins -- so a rewrite of unchanged
+// coverage commits identical bytes. An unchanged slot keeps the file already on
+// disk instead; a slot whose last row left is pruned. The commit runs through
+// the shared shard primitives in shardstore.go: the state file and the manifest
+// are written after the slot files, each write atomic, so a crash never leaves
+// a half-written shard set behind a bound manifest.
+func WriteChannelShards(dir string, events []chain.Event, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	s := NewChannelShardSet()
+	s.Add(ChannelRowsFrom(events))
+	return s.Write(dir, height, trieHeight, tipHash)
+}
+
+// ChannelRowsFrom decodes each declaring event's value into pointer rows: one
+// row per item whose signed envelope names a channel. The linkage needs only
+// the envelope, not decodable metadata: a value whose wrapped metadata carries
+// an unsupported version still names its signing channel, so status is not
+// branched on -- a nil meta or an empty ChannelID skips. Rows are sorted by
+// channel, claim id, and height, then folded: a claim updating under its
+// channel re-signs with the same channel claim ID, so it collapses to its
+// newest row instead of duplicating it. The result is the shape
+// ChannelShardSet.Add folds further rows into.
+func ChannelRowsFrom(events []chain.Event) []ChannelPointer {
+	var rows []ChannelPointer
+	for _, ev := range events {
+		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
+			continue
+		}
+		m, _ := claim.Decode(ev.Value)
+		if m == nil || m.ChannelID == "" {
+			// Malformed values carry no envelope to read; unsigned-era values
+			// and every earlier form name no channel. Skipped, not fatal.
+			continue
+		}
+		rows = append(rows, ChannelPointer{Channel: m.ChannelID, ClaimID: ev.ClaimID, Name: ev.Name, Height: ev.Height})
+	}
+	sort.Slice(rows, func(i, j int) bool { return lessChannelPointer(rows[i], rows[j]) })
+	// Sorted by height within each item, the newest declaration is the last of
+	// each adjacent run; keep it and drop the superseded earlier rows.
+	folded := make([]ChannelPointer, 0, len(rows))
+	for i := range rows {
+		if i+1 < len(rows) && rows[i+1].Channel == rows[i].Channel && rows[i+1].ClaimID == rows[i].ClaimID {
+			continue
+		}
+		folded = append(folded, rows[i])
+	}
+	return folded
+}
+
+// lessChannelPointer orders rows by channel, then item claim ID, then height:
+// the order a rewrite commits identically and the fold's adjacency depends on.
+func lessChannelPointer(a, b ChannelPointer) bool {
+	if a.Channel != b.Channel {
+		return a.Channel < b.Channel
+	}
+	if a.ClaimID != b.ClaimID {
+		return a.ClaimID < b.ClaimID
+	}
+	return a.Height < b.Height
+}
+
+// ChannelShardSet accumulates channel pointers across ranges so each checkpoint
+// commits only the slots its rows touch. Rows added across several calls end up
+// in exactly the buffers one derivation over their union would produce.
+type ChannelShardSet struct {
+	slots map[int][]ChannelPointer
+	dirty map[int]bool
+}
+
+// NewChannelShardSet returns an empty set ready for Add.
+func NewChannelShardSet() *ChannelShardSet {
+	return &ChannelShardSet{
+		slots: make(map[int][]ChannelPointer),
+		dirty: make(map[int]bool),
+	}
+}
+
+// Add folds rows into the set: rows are grouped by slot, each group joins the
+// slot's buffer, and every touched slot is re-sorted in lessChannelPointer
+// order with one row kept per item -- the newest height wins, so a claim whose
+// update lands in a later range than its original collapses there too. An empty
+// add touches nothing.
+func (s *ChannelShardSet) Add(rows []ChannelPointer) {
+	fresh := groupShards(rows, channelShardDomain, channelShardBits, func(p ChannelPointer) string {
+		return p.Channel
+	})
+	for slot, batch := range fresh {
+		buf := append(s.slots[slot], batch...)
+		sort.Slice(buf, func(i, j int) bool { return lessChannelPointer(buf[i], buf[j]) })
+		// Keep the last row of each item's adjacent run: sorted by height, that
+		// is the newest declaration of the item.
+		w := 0
+		for i := range buf {
+			if i+1 < len(buf) && buf[i+1].Channel == buf[i].Channel && buf[i+1].ClaimID == buf[i].ClaimID {
+				continue
+			}
+			buf[w] = buf[i]
+			w++
+		}
+		s.slots[slot] = buf[:w]
+		s.dirty[slot] = true
+	}
+}
+
+// Write commits the accumulated slot set bound to the given checkpoint state,
+// then clears the dirty marks. Only the slots the set marks dirty are
+// re-committed; the rest keep the files already on disk.
+func (s *ChannelShardSet) Write(dir string, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	m, err := commitShards(channelShardView(dir), s.slots, s.dirty, height, trieHeight, tipHash, func(p ChannelPointer) string {
+		return p.Channel
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.dirty = make(map[int]bool)
+	return m, nil
+}
+
+// LookupChannel resolves one channel through the view: readers pass the
+// display-order claim ID of an @name -- the winners view's row for it -- and
+// get that channel's item rows from the one slot the key hashes to. A channel
+// with no items reads as no rows rather than an error; a slot whose body does
+// not hash to its header's sha256 fails loudly instead of being trusted.
+func LookupChannel(dir, channelID string) ([]ChannelPointer, error) {
+	return lookupShards[ChannelPointer](channelShardView(dir), channelID, func(p ChannelPointer, key string) bool {
+		return p.Channel == key
+	})
+}
+
+// ChannelShardsBound reports whether the view's manifest is bound to the given
+// checkpoint state. It reads only the manifest; the daemon rebuilds a view that
+// is missing or stale rather than failing.
+func ChannelShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
+	return channelShardView(dir).bound(height, trieHeight, tipHash)
+}

@@ -360,6 +360,15 @@ func TestCommitmentIdentities(t *testing.T) {
 	if !strings.HasPrefix(tokenShardDomain, "lbry-token/") {
 		t.Errorf("token shards domain %q left the project namespace", tokenShardDomain)
 	}
+	if ChannelShardsFormat != "lbry-channel-shards/1" {
+		t.Errorf("ChannelShardsFormat = %q, want lbry-channel-shards/1", ChannelShardsFormat)
+	}
+	if channelShardDomain != "lbry-channel/shards/1\n" {
+		t.Errorf("channelShardDomain = %q, want lbry-channel/shards/1\n", channelShardDomain)
+	}
+	if !strings.HasPrefix(channelShardDomain, "lbry-channel/") {
+		t.Errorf("channel shards domain %q left the project namespace", channelShardDomain)
+	}
 }
 
 // TestWriteWinnersRoundTrip pins that a written winners file loads back with
