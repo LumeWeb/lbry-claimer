@@ -331,15 +331,30 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 // or stale manifest is not bound; the caller rebuilds rather than fails. The
 // daemon never reads shard rows back, so nothing decodes them here.
 func (v shardView) bound(height, trieHeight int64, tipHash string) bool {
-	md, err := os.ReadFile(v.manifest)
+	return boundTriple(v.manifest, height, trieHeight, tipHash)
+}
+
+// boundTriple reports whether the manifest at path is bound to the given checkpoint
+// state: height, trieHeight, and tipHash all match. It reads only the manifest --
+// re-hashing view files would read every shard on every start; lookups verify each
+// file against its own header when a reader fetches it instead. A missing or unreadable
+// manifest is not bound; the caller rebuilds rather than fails. Every view's manifest
+// carries these three fields under the same names, whichever other fields it records
+// beside them.
+func boundTriple(path string, height, trieHeight int64, tipHash string) bool {
+	md, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
-	var m ShardManifest
-	if err := json.Unmarshal(md, &m); err != nil {
+	var core struct {
+		Height     int64  `json:"height"`
+		TrieHeight int64  `json:"trie_height"`
+		TipHash    string `json:"tip_hash"`
+	}
+	if err := json.Unmarshal(md, &core); err != nil {
 		return false
 	}
-	return m.Height == height && m.TrieHeight == trieHeight && m.TipHash == tipHash
+	return core.Height == height && core.TrieHeight == trieHeight && core.TipHash == tipHash
 }
 
 // lookupShards resolves one key through the view: it fetches the small manifest,

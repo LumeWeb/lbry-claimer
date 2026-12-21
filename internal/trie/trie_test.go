@@ -369,6 +369,11 @@ func TestCommitmentIdentities(t *testing.T) {
 	if !strings.HasPrefix(channelShardDomain, "lbry-channel/") {
 		t.Errorf("channel shards domain %q left the project namespace", channelShardDomain)
 	}
+	// The name directory has no placement domain -- its layout is the global sort order
+	// its manifest records -- so only its format is pinned here.
+	if NameShardsFormat != "lbry-name-shards/1" {
+		t.Errorf("NameShardsFormat = %q, want lbry-name-shards/1", NameShardsFormat)
+	}
 }
 
 // TestWriteWinnersRoundTrip pins that a written winners file loads back with
