@@ -1680,6 +1680,130 @@ func TestRunWritesChannelShards(t *testing.T) {
 	}
 }
 
+// TestRunWritesNameShards pins that the daemon commits the name directory on each
+// range and rebuilds it from verified coverage when its manifest is missing. The
+// fixture claims ucberkeley-vHUDJ4w4GHg at 145151 and updates it under the same
+// claim id through the tip, so the directory keeps one row at the newest height.
+func TestRunWritesNameShards(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	src, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	want := scan.RangeDirName(spendsTip-2, spendsTip)
+	runToTip := func(runner *Runner) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(ctx) }()
+		deadline := time.After(15 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
+				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("daemon stopped before the tip: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			case <-deadline:
+				t.Fatal("daemon did not reach the fixture tip")
+			}
+		}
+	}
+
+	// First run: scan the window; the name directory manifest lands in the trie
+	// directory.
+	runToTip(New(cfg, lv.Logger, src))
+
+	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := ranges[len(ranges)-1]
+	trieDir := trie.Dir(cfg.Scan.DataDir)
+
+	md, err := os.ReadFile(trie.NameShardsManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read name shards manifest: %v", err)
+	}
+	var m trie.NameShardsManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		t.Fatalf("decode name shards manifest: %v", err)
+	}
+	if m.Format != trie.NameShardsFormat || m.Height != last.To || m.TipHash != last.Manifest.TipHash {
+		t.Fatalf("name shards manifest = %+v, want format %s height %d tip %s",
+			m, trie.NameShardsFormat, last.To, last.Manifest.TipHash)
+	}
+	if m.TrieHeight != int64(spendsTip-spendsFrom+1) {
+		t.Fatalf("name shards manifest trie height = %d, want %d", m.TrieHeight, spendsTip-spendsFrom+1)
+	}
+	if m.Count < 1 || m.Chunks < 1 || len(m.Boundaries) != m.Chunks {
+		t.Fatalf("name manifest count/chunks/boundaries = %d/%d/%d, want rows and chunks with one boundary each",
+			m.Count, m.Chunks, len(m.Boundaries))
+	}
+	if got := countShardFiles(t, trie.NameShardsDir(trieDir)); got != m.Chunks {
+		t.Errorf("name chunk files = %d, manifest chunks = %d", got, m.Chunks)
+	}
+
+	// The claim at 145151 and its updates through the tip share a claim id: one row
+	// at the newest height, found under any query casing.
+	const name = "ucberkeley-vHUDJ4w4GHg"
+	const claimID = "aabf0146c1523b4319ed74f062263225db62e086"
+	for _, query := range []string{name, strings.ToUpper(name)} {
+		got, err := trie.LookupNames(trieDir, query)
+		if err != nil || len(got) != 1 || got[0].Name != name || got[0].ClaimID != claimID || got[0].Height != spendsTip {
+			t.Errorf("LookupNames(%q) = (%+v, %v), want one row at height %d", query, got, err, spendsTip)
+		}
+	}
+
+	if got, err := trie.LookupNames(trieDir, "zz-no-such"); err != nil || len(got) != 0 {
+		t.Errorf("LookupNames(zz-no-such) = (%+v, %v), want no rows", got, err)
+	}
+
+	// Delete the manifest and restart: the daemon must rebuild the directory from
+	// the seeded coverage rather than fail or export nothing.
+	if err := os.Remove(trie.NameShardsManifestPath(trieDir)); err != nil {
+		t.Fatal(err)
+	}
+	src2, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runToTip(New(cfg, lv.Logger, src2))
+
+	if !trie.NameShardsBound(trieDir, last.To, int64(spendsTip-spendsFrom+1), last.Manifest.TipHash) {
+		t.Fatal("rebuilt name directory is not bound to the checkpoint")
+	}
+	md, err = os.ReadFile(trie.NameShardsManifestPath(trieDir))
+	if err != nil {
+		t.Fatalf("read rebuilt name shards manifest: %v", err)
+	}
+	var rebuilt trie.NameShardsManifest
+	if err := json.Unmarshal(md, &rebuilt); err != nil {
+		t.Fatalf("decode rebuilt name shards manifest: %v", err)
+	}
+	if rebuilt.Count != m.Count || rebuilt.Chunks != m.Chunks {
+		t.Errorf("rebuilt name manifest count/chunks = %d/%d, want %d/%d", rebuilt.Count, rebuilt.Chunks, m.Count, m.Chunks)
+	}
+	got, err := trie.LookupNames(trieDir, name)
+	if err != nil || len(got) != 1 || got[0].Height != spendsTip {
+		t.Errorf("LookupNames after rebuild = (%+v, %v), want one row at height %d", got, err, spendsTip)
+	}
+}
+
 // flakySource fails RawBlockAt at chosen heights a bounded number of times and
 // delegates otherwise. It exists to exercise the daemon's retry path.
 type flakySource struct {

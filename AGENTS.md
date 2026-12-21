@@ -100,6 +100,12 @@ at its newest height; a row is kept only when the item's signed envelope verifie
 against a key the channel had published by the item's height, gathered from
 verified coverage, and
 `trie.LookupChannel` verifies each slot's sha256 on fetch.
+`trie.NameShardsDir` and
+`trie.NameShardsManifestPath` own the name directory the same way: one row per
+claim under its name, folded to its newest height, sorted by lowercased name so
+prefix browsing stays contiguous; rows live in byte-capped chunks in global sort
+order with a sparse boundary manifest, and `trie.LookupNames` verifies each
+chunk's sha256 on fetch.
 
 **Structs.** Keep only fields something reads.
 
@@ -113,7 +119,9 @@ entities-shards domain, and `trie.ContentShardsFormat` and the content-shards
 domain that also pins slot placement, and `trie.TokenShardsFormat` and the
 token-shards domain that also pins slot placement, and
 `trie.ChannelShardsFormat` and the channel-shards domain that also pins slot
-placement.
+placement, and `trie.NameShardsFormat` for the name directory, which has no
+placement domain: its layout is the global sort order its manifest records
+directly.
 `TestCommitmentIdentities` pins them. Changing one invalidates every range or
 index already written, so change it only with the user's approval. The same
 applies to the wire User-Agent.

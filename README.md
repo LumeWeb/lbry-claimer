@@ -201,6 +201,19 @@ hash slot, with a manifest bound to the same checkpoint state. A reader resolves
 a channel claim ID to its slot and fetches that one file to list everything that
 channel published, checking the slot's checksum before trusting its rows.
 
+Beside it the daemon writes the name directory: one row per claim under its
+name, so a reader can browse and autocomplete names without scanning the event
+log. Rows fold to one entry per name and claim ID at its newest height. Sort
+order is by lowercased name first, then the exact name, claim ID, and height,
+so every casing of a name sits in one run and prefix queries stay contiguous;
+rows keep the name's exact casing. Unlike the sharded views, the directory has
+no hash slots: it lays rows out in chunks of a fixed byte size in global sort
+order, and its manifest records the chunk size, the chunk count, and the first
+name of every chunk as boundaries. A reader locates the chunks a prefix spans
+from the manifest alone and fetches only those, checking each chunk's checksum
+before trusting its rows; a missing or tampered chunk fails loudly rather than
+silently truncating the listing.
+
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 
