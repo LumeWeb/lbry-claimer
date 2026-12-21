@@ -275,6 +275,10 @@ func capTokenRows(rows []TokenPointer) []TokenPointer {
 // byte-stable through the state file, so an unchanged rewrite commits identical
 // bytes. The daemon holds one set for its run: startup seeds it from the verified
 // coverage and each range adds only that range's rows at its durability boundary.
+//
+// The set keeps its own buffers on purpose: its fold merges by key against the
+// slot's history and caps rows per token, which SlotSet's sort-and-dedup loop is
+// not. Folding it into the shared set would add a hook only this view uses.
 type TokenShardSet struct {
 	slots map[int][]TokenPointer
 	dirty map[int]bool

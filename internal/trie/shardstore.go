@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -322,6 +323,78 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 		return nil, err
 	}
 	return &m, nil
+}
+
+// SlotSet is one sharded view's incremental buffers: rows accumulate per slot
+// across Add calls and Write commits only the slots a call touched, through the
+// shared primitives above. The view function, placement domain and width, slot
+// key, sort order, and item equality arrive from each view file, so the fold and
+// commit invariant lives here once while every view keeps its own rows,
+// derivation, and identities beside it. Views whose fold is not this loop -- the
+// token view merges by key against history and caps rows -- keep their own set
+// instead of forcing a hook into it.
+type SlotSet[T any] struct {
+	viewFn func(dir string) shardView
+	domain string // placement domain: hashed with the key into a slot
+	bits   int    // slot count is 1<<bits; also pins the file-name width
+	key    func(T) string
+	less   func(a, b T) bool
+	same   func(a, b T) bool // adjacent-run item equality; newest row wins
+	slots  map[int][]T
+	dirty  map[int]bool
+}
+
+// newSlotSet returns an empty set ready for Add.
+func newSlotSet[T any](viewFn func(dir string) shardView, domain string, bits int,
+	key func(T) string, less func(a, b T) bool, same func(a, b T) bool) *SlotSet[T] {
+	return &SlotSet[T]{
+		viewFn: viewFn,
+		domain: domain,
+		bits:   bits,
+		key:    key,
+		less:   less,
+		same:   same,
+		slots:  make(map[int][]T),
+		dirty:  make(map[int]bool),
+	}
+}
+
+// Add folds rows into the set: rows are grouped by slot, each group joins the
+// slot's buffer, and every touched slot is re-sorted in less order with one row
+// kept per adjacent run of equal items -- the last row of the run wins, which is
+// the newest declaration once the sort orders height last. Rows added across
+// several calls end up in exactly the buffers one Add over their union would
+// produce. An empty add touches nothing.
+func (s *SlotSet[T]) Add(rows []T) {
+	for slot, batch := range groupShards(rows, s.domain, s.bits, s.key) {
+		buf := append(s.slots[slot], batch...)
+		sort.Slice(buf, func(i, j int) bool { return s.less(buf[i], buf[j]) })
+		w := 0
+		for i := range buf {
+			if i+1 < len(buf) && s.same(buf[i], buf[i+1]) {
+				continue
+			}
+			buf[w] = buf[i]
+			w++
+		}
+		s.slots[slot] = buf[:w]
+		s.dirty[slot] = true
+	}
+}
+
+// Write commits the set into dir bound to height, trieHeight, and tipHash
+// through commitShards: one self-describing file per occupied slot, the state
+// file recording every occupied slot's body sha256, and the slim manifest last.
+// Only dirty slots are marshalled and digested; a clean slot whose file is on
+// disk keeps it as-is, tampered files included -- an unchanged rewrite never
+// repairs them. The dirty flags clear only once the commit succeeds.
+func (s *SlotSet[T]) Write(dir string, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	m, err := commitShards(s.viewFn(dir), s.slots, s.dirty, height, trieHeight, tipHash, s.key)
+	if err != nil {
+		return nil, err
+	}
+	s.dirty = make(map[int]bool)
+	return m, nil
 }
 
 // bound reports whether the view's manifest is bound to the given checkpoint

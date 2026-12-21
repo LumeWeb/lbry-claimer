@@ -144,65 +144,18 @@ func lessUriPointer(a, b UriPointer) bool {
 	return a.ClaimID < b.ClaimID
 }
 
-// UriShardSet accumulates pointer rows per slot so each checkpoint commits only
-// the slots its newly added rows touched. Add hashes every row once into its
-// slot buffer and keeps the buffer sorted and deduplicated; Write marshals and
-// digests only the dirty slots and keeps the files the state file records for
-// the clean ones, so a full-chain scan does work linear in each range's new
-// rows instead of quadratic in the accumulated coverage. The daemon holds one
-// set for its run: startup seeds it from the verified coverage and each range
-// adds only that range's rows at its durability boundary.
-type UriShardSet struct {
-	slots map[int][]UriPointer
-	dirty map[int]bool
-}
+// UriShardSet is the uri view's incremental slot buffers. The fold and commit
+// live in SlotSet in shardstore.go, owned once for every view whose fold is that
+// loop; this file keeps the view's rows, derivation, comparator, and identities
+// beside it.
+type UriShardSet = SlotSet[UriPointer]
 
 // NewUriShardSet returns an empty set ready for Add.
 func NewUriShardSet() *UriShardSet {
-	return &UriShardSet{
-		slots: make(map[int][]UriPointer),
-		dirty: make(map[int]bool),
-	}
-}
-
-// Add folds rows into the set: rows are grouped by slot, each group folds into
-// the slot's buffer, and every touched slot is re-sorted and deduplicated in
-// lessUriPointer order. Rows added across several calls end up in exactly the
-// buffers one Add over their union would produce -- a claim whose update lands
-// in a later range than its original collapses to one pointer there too. An
-// empty add touches nothing.
-func (s *UriShardSet) Add(rows []UriPointer) {
-	for slot, batch := range groupShards(rows, uriShardDomain, uriShardBits, func(p UriPointer) string { return p.URI }) {
-		buf := append(s.slots[slot], batch...)
-		sort.Slice(buf, func(i, j int) bool { return lessUriPointer(buf[i], buf[j]) })
-		w := 0
-		for i := 1; i < len(buf); i++ {
-			if buf[i] != buf[w] {
-				w++
-				buf[w] = buf[i]
-			}
-		}
-		s.slots[slot] = buf[:w+1]
-		s.dirty[slot] = true
-	}
-}
-
-// Write commits the set into dir bound to height, trieHeight, and tipHash
-// through the shared shard primitives in shardstore.go: one self-describing
-// file per occupied slot, the state file recording every occupied slot's body
-// sha256, and the slim manifest last. Only dirty slots are marshalled and
-// digested; a clean slot whose file is on disk keeps it as-is, tampered files
-// included -- an unchanged rewrite never repairs them. The dirty flags clear
-// only once the commit succeeds.
-func (s *UriShardSet) Write(dir string, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
-	m, err := commitShards(uriShardView(dir), s.slots, s.dirty, height, trieHeight, tipHash, func(p UriPointer) string {
-		return p.URI
-	})
-	if err != nil {
-		return nil, err
-	}
-	s.dirty = make(map[int]bool)
-	return m, nil
+	return newSlotSet(uriShardView, uriShardDomain, uriShardBits,
+		func(p UriPointer) string { return p.URI },
+		lessUriPointer,
+		func(a, b UriPointer) bool { return a == b })
 }
 
 // UriShardsBound reports whether the sharded uri view in dir is bound to the

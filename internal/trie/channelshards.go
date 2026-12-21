@@ -260,61 +260,18 @@ func lessChannelPointer(a, b ChannelPointer) bool {
 	return a.Height < b.Height
 }
 
-// ChannelShardSet accumulates channel pointers across ranges so each checkpoint
-// commits only the slots its rows touch. Rows added across several calls end up
-// in exactly the buffers one derivation over their union would produce.
-type ChannelShardSet struct {
-	slots map[int][]ChannelPointer
-	dirty map[int]bool
-}
+// ChannelShardSet is the channel view's incremental slot buffers; the fold and
+// commit live in SlotSet in shardstore.go. The item equality pairs channel and
+// claim id rather than whole rows because a row carries its height: an adjacent
+// run of one item collapses to its newest declaration.
+type ChannelShardSet = SlotSet[ChannelPointer]
 
 // NewChannelShardSet returns an empty set ready for Add.
 func NewChannelShardSet() *ChannelShardSet {
-	return &ChannelShardSet{
-		slots: make(map[int][]ChannelPointer),
-		dirty: make(map[int]bool),
-	}
-}
-
-// Add folds rows into the set: rows are grouped by slot, each group joins the
-// slot's buffer, and every touched slot is re-sorted in lessChannelPointer
-// order with one row kept per item -- the newest height wins, so a claim whose
-// update lands in a later range than its original collapses there too. An empty
-// add touches nothing.
-func (s *ChannelShardSet) Add(rows []ChannelPointer) {
-	fresh := groupShards(rows, channelShardDomain, channelShardBits, func(p ChannelPointer) string {
-		return p.Channel
-	})
-	for slot, batch := range fresh {
-		buf := append(s.slots[slot], batch...)
-		sort.Slice(buf, func(i, j int) bool { return lessChannelPointer(buf[i], buf[j]) })
-		// Keep the last row of each item's adjacent run: sorted by height, that
-		// is the newest declaration of the item.
-		w := 0
-		for i := range buf {
-			if i+1 < len(buf) && buf[i+1].Channel == buf[i].Channel && buf[i+1].ClaimID == buf[i].ClaimID {
-				continue
-			}
-			buf[w] = buf[i]
-			w++
-		}
-		s.slots[slot] = buf[:w]
-		s.dirty[slot] = true
-	}
-}
-
-// Write commits the accumulated slot set bound to the given checkpoint state,
-// then clears the dirty marks. Only the slots the set marks dirty are
-// re-committed; the rest keep the files already on disk.
-func (s *ChannelShardSet) Write(dir string, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
-	m, err := commitShards(channelShardView(dir), s.slots, s.dirty, height, trieHeight, tipHash, func(p ChannelPointer) string {
-		return p.Channel
-	})
-	if err != nil {
-		return nil, err
-	}
-	s.dirty = make(map[int]bool)
-	return m, nil
+	return newSlotSet(channelShardView, channelShardDomain, channelShardBits,
+		func(p ChannelPointer) string { return p.Channel },
+		lessChannelPointer,
+		func(a, b ChannelPointer) bool { return a.Channel == b.Channel && a.ClaimID == b.ClaimID })
 }
 
 // LookupChannel resolves one channel through the view: readers pass the
