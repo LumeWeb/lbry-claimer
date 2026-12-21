@@ -412,9 +412,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	// and the commit rewrites only the slots those rows touch; a failure here is
 	// fatal like the rest of the commit window. Only the signed era contributes:
 	// pre-envelope values name no channel.
-	for k, v := range trie.ChannelKeysFrom(res.Events) {
-		r.channelKeys[k] = append(r.channelKeys[k], v...)
-	}
+	trie.MergeChannelKeys(r.channelKeys, trie.ChannelKeysFrom(res.Events))
 	rows, st := trie.ChannelRowsFrom(res.Events, r.channelKeys)
 	r.log.Info("channel verification",
 		zap.Int("signed", st.Signed),

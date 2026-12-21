@@ -1,6 +1,7 @@
 package trie
 
 import (
+	"bytes"
 	"encoding/hex"
 	"path/filepath"
 	"sort"
@@ -115,9 +116,9 @@ type ChannelKey struct {
 // ChannelKeysFrom gathers each certificate claim's public key point, keyed by the
 // certificate's display claim ID -- the id a signed item envelope names in its
 // channel field. A claim can publish more than one key over its life; every
-// publication is kept, with the height it arrived at, so an item verifies against
-// any key published by then. Callers keep one map across ranges so an item can
-// verify against a certificate claimed in an earlier range.
+// distinct key is kept once, with the earliest height it was published at, so an
+// item verifies against any key published by then. Republishing the same point
+// adds nothing: eligibility and outcome depend only on the point.
 func ChannelKeysFrom(events []chain.Event) map[string][]ChannelKey {
 	keys := make(map[string][]ChannelKey)
 	for _, ev := range events {
@@ -125,10 +126,35 @@ func ChannelKeysFrom(events []chain.Event) map[string][]ChannelKey {
 			continue
 		}
 		if pub, ok := claim.CertificatePublicKey(ev.Value); ok {
-			keys[ev.ClaimID] = append(keys[ev.ClaimID], ChannelKey{Point: pub, Height: ev.Height})
+			keys[ev.ClaimID] = appendChannelKey(keys[ev.ClaimID], ChannelKey{Point: pub, Height: ev.Height})
 		}
 	}
 	return keys
+}
+
+// MergeChannelKeys folds src into dst under the same rule ChannelKeysFrom uses:
+// a point dst already retains is skipped. Ranges arrive in log order, so the
+// earliest publication of a point is the one kept, and a channel that republishes
+// its certificate cannot grow the map or the per-item scan.
+func MergeChannelKeys(dst, src map[string][]ChannelKey) {
+	for k, v := range src {
+		for _, e := range v {
+			dst[k] = appendChannelKey(dst[k], e)
+		}
+	}
+}
+
+// appendChannelKey adds k unless the same point is already retained. The earliest
+// publication of a point governs eligibility for every item: an item eligible for
+// a later duplicate is also eligible for the earlier one, and the verification
+// outcome depends only on the point.
+func appendChannelKey(ks []ChannelKey, k ChannelKey) []ChannelKey {
+	for _, e := range ks {
+		if bytes.Equal(e.Point, k.Point) {
+			return ks
+		}
+	}
+	return append(ks, k)
 }
 
 // ChannelStats counts how a batch of events classified under signature

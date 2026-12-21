@@ -707,3 +707,57 @@ func TestChannelRowsRotationDeterminism(t *testing.T) {
 	}
 	check("incremental", incremental)
 }
+
+// TestChannelKeysDedupedByPoint pins that republishing the same key keeps one
+// entry at the earliest height, while a genuinely new key is retained. A later
+// duplicate of a point adds no eligibility: an item eligible for it is also
+// eligible for the earlier publication, and verification outcome depends only on
+// the point.
+func TestChannelKeysDedupedByPoint(t *testing.T) {
+	pair := newChannelPair(t, 11)
+	priv2, err := btcec.NewPrivateKey(btcec.S256())
+	if err != nil {
+		t.Fatalf("generate second key: %v", err)
+	}
+	certBody2, err := proto.Marshal(&pb.Claim{Type: &pb.Claim_Channel{Channel: &pb.Channel{PublicKey: pkixDER(t, priv2.PubKey().SerializeUncompressed())}}})
+	if err != nil {
+		t.Fatalf("marshal second certificate: %v", err)
+	}
+	rotated := pair
+	rotated.priv = priv2
+	rotated.certValue = append([]byte{0x00}, certBody2...)
+
+	events := []chain.Event{
+		pair.certEvent(1),    // first publication of key A
+		pair.certEvent(4),    // the same key republished later
+		rotated.certEvent(2), // distinct key B, published between them
+	}
+	keys := ChannelKeysFrom(events)
+	ks := keys[pair.key]
+	if len(ks) != 2 {
+		t.Fatalf("keys = %+v, want two entries: key A and key B", ks)
+	}
+	wantA := pair.priv.PubKey().SerializeUncompressed()
+	wantB := priv2.PubKey().SerializeUncompressed()
+	var hA, hB int64 = -1, -1
+	for _, k := range ks {
+		switch {
+		case bytes.Equal(k.Point, wantA):
+			hA = k.Height
+		case bytes.Equal(k.Point, wantB):
+			hB = k.Height
+		}
+	}
+	if hA != 1 || hB != 2 {
+		t.Errorf("heights: A = %d, B = %d, want 1 and 2", hA, hB)
+	}
+
+	// The daemon merge keeps the same rule: folding a batch that republishes a
+	// retained point adds nothing.
+	merged := map[string][]ChannelKey{}
+	MergeChannelKeys(merged, ChannelKeysFrom(events[:1]))
+	MergeChannelKeys(merged, ChannelKeysFrom(events))
+	if len(merged[pair.key]) != 2 {
+		t.Errorf("merged = %+v, want the same two entries", merged[pair.key])
+	}
+}
