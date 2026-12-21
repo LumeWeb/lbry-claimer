@@ -5,7 +5,6 @@ import (
 	"sort"
 
 	"go.lumeweb.com/lbry-claimer/internal/chain"
-	"go.lumeweb.com/lbry-claimer/internal/claim"
 )
 
 const (
@@ -104,17 +103,9 @@ func WriteContentShards(dir string, events []chain.Event, height, trieHeight int
 // ContentShardSet.Add folds further rows into.
 func ContentRowsFrom(events []chain.Event) []ContentPointer {
 	var rows []ContentPointer
-	for _, ev := range events {
-		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
-			continue
-		}
-		m, status := claim.Decode(ev.Value)
-		if status != claim.MetaOK || m == nil {
-			// Malformed or carrying nothing readable: skipped, not fatal.
-			continue
-		}
-		for _, s := range m.Sources {
-			rows = append(rows, ContentPointer{Kind: s.Kind, Hash: s.Hash, Name: ev.Name, ClaimID: ev.ClaimID})
+	for _, d := range declaringValues(events) {
+		for _, s := range d.meta.Sources {
+			rows = append(rows, ContentPointer{Kind: s.Kind, Hash: s.Hash, Name: d.ev.Name, ClaimID: d.ev.ClaimID})
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return lessContentPointer(rows[i], rows[j]) })
@@ -160,12 +151,7 @@ func NewContentShardSet() *ContentShardSet {
 }
 
 // ContentShardsBound reports whether the sharded content view in dir is bound to
-// the given checkpoint state: its manifest matches height, trieHeight, and
-// tipHash. Like the other shard bounds it reads only the manifest -- re-hashing
-// slot files would read every shard on every start; LookupContent verifies each
-// slot against its own header when a reader fetches it instead. A missing or
-// stale manifest is not bound; the daemon rebuilds rather than fails. The daemon
-// never reads shard rows back, so nothing decodes them here.
+// the given checkpoint state.
 func ContentShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return contentShardView(dir).bound(height, trieHeight, tipHash)
 }

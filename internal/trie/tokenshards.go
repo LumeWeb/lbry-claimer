@@ -120,17 +120,9 @@ func WriteTokenShards(dir string, events []chain.Event, height, trieHeight int64
 // no rows.
 func TokenRowsFrom(events []chain.Event) []TokenPointer {
 	var rows []TokenPointer
-	for _, ev := range events {
-		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
-			continue
-		}
-		m, status := claim.Decode(ev.Value)
-		if status != claim.MetaOK || m == nil {
-			// Malformed or carrying nothing readable: skipped, not fatal.
-			continue
-		}
-		for _, tok := range tokenKeys(m) {
-			rows = append(rows, TokenPointer{Token: tok, Name: ev.Name, ClaimID: ev.ClaimID, Height: ev.Height})
+	for _, d := range declaringValues(events) {
+		for _, tok := range tokenKeys(d.meta) {
+			rows = append(rows, TokenPointer{Token: tok, Name: d.ev.Name, ClaimID: d.ev.ClaimID, Height: d.ev.Height})
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return lessTokenPointer(rows[i], rows[j]) })
@@ -386,12 +378,7 @@ func (s *TokenShardSet) Write(dir string, height, trieHeight int64, tipHash stri
 }
 
 // TokenShardsBound reports whether the sharded token view in dir is bound to the
-// given checkpoint state: its manifest matches height, trieHeight, and tipHash.
-// Like the other shard bounds it reads only the manifest -- re-hashing slot
-// files would read every shard on every start; LookupToken verifies each slot
-// against its own header when a reader fetches it instead. A missing or stale
-// manifest is not bound; the daemon rebuilds rather than fails. The daemon never
-// reads shard rows back, so nothing decodes them here.
+// given checkpoint state.
 func TokenShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return tokenShardView(dir).bound(height, trieHeight, tipHash)
 }

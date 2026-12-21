@@ -5,7 +5,6 @@ import (
 	"sort"
 
 	"go.lumeweb.com/lbry-claimer/internal/chain"
-	"go.lumeweb.com/lbry-claimer/internal/claim"
 )
 
 const (
@@ -104,19 +103,11 @@ func WriteURIShards(dir string, events []chain.Event, height, trieHeight int64, 
 // UriShardSet.Add folds further rows into.
 func URIRowsFrom(events []chain.Event) []UriPointer {
 	var rows []UriPointer
-	for _, ev := range events {
-		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
+	for _, d := range declaringValues(events) {
+		if d.meta.URI == "" {
 			continue
 		}
-		m, status := claim.Decode(ev.Value)
-		if status != claim.MetaOK || m == nil {
-			// Malformed or carrying nothing readable: skipped, not fatal.
-			continue
-		}
-		if m.URI == "" {
-			continue
-		}
-		rows = append(rows, UriPointer{URI: m.URI, Name: ev.Name, ClaimID: ev.ClaimID})
+		rows = append(rows, UriPointer{URI: d.meta.URI, Name: d.ev.Name, ClaimID: d.ev.ClaimID})
 	}
 	sort.Slice(rows, func(i, j int) bool { return lessUriPointer(rows[i], rows[j]) })
 	deduped := make([]UriPointer, 0, len(rows))
@@ -159,12 +150,7 @@ func NewUriShardSet() *UriShardSet {
 }
 
 // UriShardsBound reports whether the sharded uri view in dir is bound to the
-// given checkpoint state: its manifest matches height, trieHeight, and tipHash.
-// Like the other shard bounds it reads only the manifest -- re-hashing slot
-// files would read every shard on every start; LookupURI verifies each slot
-// against its own header when a reader fetches it instead. A missing or stale
-// manifest is not bound; the daemon rebuilds rather than fails. The daemon never
-// reads shard rows back, so nothing decodes them here.
+// given checkpoint state.
 func UriShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return uriShardView(dir).bound(height, trieHeight, tipHash)
 }
