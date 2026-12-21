@@ -369,6 +369,15 @@ func TestCommitmentIdentities(t *testing.T) {
 	if !strings.HasPrefix(channelShardDomain, "lbry-channel/") {
 		t.Errorf("channel shards domain %q left the project namespace", channelShardDomain)
 	}
+	if UriShardsFormat != "lbry-uri-shards/1" {
+		t.Errorf("UriShardsFormat = %q, want lbry-uri-shards/1", UriShardsFormat)
+	}
+	if uriShardDomain != "lbry-uri/shards/1\n" {
+		t.Errorf("uriShardDomain = %q, want lbry-uri/shards/1\n", uriShardDomain)
+	}
+	if !strings.HasPrefix(uriShardDomain, "lbry-uri/") {
+		t.Errorf("uri shards domain %q left the project namespace", uriShardDomain)
+	}
 	// The name directory has no placement domain -- its layout is the global sort order
 	// its manifest records -- so only its format is pinned here.
 	if NameShardsFormat != "lbry-name-shards/1" {
