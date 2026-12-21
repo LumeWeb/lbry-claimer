@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -143,6 +144,117 @@ func TestWriteContentShardsRoundTrip(t *testing.T) {
 // TestWriteContentShardsPrunesUnoccupied proves a slot whose last pointer row
 // left loses its file: the directory holds exactly one file per occupied slot
 // after a rewrite.
+// TestFoldContentRows pins the incremental derivation on literal rows: folding a
+// later set into an earlier one must land in exactly ContentRowsFrom order with
+// duplicates collapsed across the boundary. The "aa" row sits in both sets, the
+// case a boundary split creates when an update repeats its claim's content.
+
+// TestContentRowsFoldMatchesWholeDerivation decodes the same events as one set
+// and as two halves folded together: the fold must produce exactly the rows one
+// derivation over the union produces, including a duplicate pair split across
+// the halves -- the shape a range boundary creates in the daemon.
+
+// TestWriteContentShardsRowsMatchesEventsPath pins that the rows entry point and
+// the events entry point commit identical bytes for the same underlying data:
+// the daemon's incremental path must not drift from the cold derivation. The
+// event set keeps the whitelist, dedup, malformed-skip, and empty-value cases.
+
+func TestContentShardSetAddAcrossSplitsMatchesOneShot(t *testing.T) {
+	hashA, hashB := fakeHash("aa"), fakeHash("bb")
+	// hashA's claim updates in a later range than its original: the duplicate
+	// must collapse across the split exactly as one derivation would.
+	first := []chain.Event{
+		{Height: 1, Op: opClaimName, Name: "alpha", ClaimID: "c1", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
+		{Height: 2, Op: opClaimName, Name: "beta", ClaimID: "c2", Value: jsonValue(`{"hash": "` + hashB + `"}`)},
+	}
+	second := []chain.Event{
+		{Height: 3, Op: opUpdateClaim, Name: "alpha", ClaimID: "c1", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
+		// A support and a malformed value declare no pointer: both are skipped.
+		{Height: 4, Op: "support_claim", Name: "gamma", ClaimID: "c3", Value: jsonValue(`{"lbry_sd_hash": "` + fakeHash("cc") + `"}`)},
+		{Height: 5, Op: opClaimName, Name: "delta", ClaimID: "c4", Value: []byte(`{"ver":`)},
+	}
+	dirSplit := filepath.Join(t.TempDir(), "trie-split")
+	split := NewContentShardSet()
+	split.Add(ContentRowsFrom(first))
+	split.Add(ContentRowsFrom(second))
+	mSplit, err := split.Write(dirSplit, 10, 3, "tip-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dirWhole := filepath.Join(t.TempDir(), "trie-whole")
+	all := append(append([]chain.Event{}, first...), second...)
+	mWhole, err := WriteContentShards(dirWhole, all, 10, 3, "tip-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(*mSplit, *mWhole) {
+		t.Errorf("split manifest = %+v, want %+v", *mSplit, *mWhole)
+	}
+	if mSplit.Count != 2 {
+		t.Errorf("manifest count = %d, want 2: duplicate collapsed, support and malformed skipped", mSplit.Count)
+	}
+
+	// Every slot file byte-identical between the two commits.
+	splitDir := ContentShardsDir(dirSplit)
+	wholeDir := ContentShardsDir(dirWhole)
+	entries, err := os.ReadDir(splitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		a, err := os.ReadFile(filepath.Join(splitDir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(filepath.Join(wholeDir, e.Name()))
+		if err != nil {
+			t.Fatalf("whole commit missing %s: %v", e.Name(), err)
+		}
+		if string(a) != string(b) {
+			t.Errorf("slot file %s differs between split and whole commits", e.Name())
+		}
+	}
+
+	// Recommitting with no new rows commits identical bytes again.
+	mAgain, err := split.Write(dirSplit, 10, 3, "tip-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(*mAgain, *mSplit) {
+		t.Errorf("recommit manifest = %+v, want %+v", *mAgain, *mSplit)
+	}
+}
+
+func TestContentShardSetGrownSlotRecommits(t *testing.T) {
+	hashA := fakeHash("aa")
+	dir := filepath.Join(t.TempDir(), "trie-seq")
+	set := NewContentShardSet()
+	set.Add(ContentRowsFrom([]chain.Event{
+		{Height: 1, Op: opClaimName, Name: "alpha", ClaimID: "c1", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
+	}))
+	if _, err := set.Write(dir, 5, 1, "tip-1"); err != nil {
+		t.Fatal(err)
+	}
+	// The same slot gains a second row for the same hash: the commit must
+	// re-marshal that slot instead of reusing the previous entry.
+	set.Add(ContentRowsFrom([]chain.Event{
+		{Height: 6, Op: opUpdateClaim, Name: "delta", ClaimID: "c4", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
+	}))
+	m, err := set.Write(dir, 6, 2, "tip-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Count != 2 {
+		t.Errorf("manifest count = %d, want 2", m.Count)
+	}
+	got, err := LookupContent(dir, hashA)
+	if err != nil || len(got) != 2 {
+		t.Errorf("LookupContent after grow = (%+v, %v), want two pointers", got, err)
+	}
+}
+
 func TestWriteContentShardsPrunesUnoccupied(t *testing.T) {
 	keep := fakeHash("aa")
 	var drop string

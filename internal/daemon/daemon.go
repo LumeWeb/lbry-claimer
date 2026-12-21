@@ -36,6 +36,11 @@ type Runner struct {
 	// events is every verified event seen so far, accumulated for the index.
 	// The seeded range events and each new range's events are appended here.
 	events []chain.Event
+	// contentShards accumulates the decoded pointer rows per slot over every
+	// verified event: startup seeds it from the coverage and each range adds only
+	// that range's rows, so a checkpoint commits only the slots those rows touch
+	// instead of re-processing the whole view.
+	contentShards *trie.ContentShardSet
 	// ct is the claim trie committed to after each range; ext tracks the
 	// unspent claim outputs its extractor needs across restarts. Both are set
 	// by openTrie before the scan loop starts.
@@ -109,6 +114,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.seed(ranges, next); err != nil {
 		return err
 	}
+	// Decode the seeded coverage's pointer rows once into the slot set, before the
+	// reconcile group: the content shards rewrite below then commits from it, and
+	// every later step adds only its own range's rows.
+	r.contentShards = trie.NewContentShardSet()
+	r.contentShards.Add(trie.ContentRowsFrom(r.events))
 	// Register the close before openTrie: a failure inside openTrie can leave
 	// an opened claim trie behind, and without the defer its repositories stay
 	// held.
@@ -342,9 +352,11 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		return fmt.Errorf("%w: write entity views: %w", errTrieCommit, err)
 	}
 	// The content view is a pointer index, not another copy of the records:
-	// each content hash maps to the claim that declares it. It derives from the
-	// same verified events this range just committed; a failure here is fatal
-	// like the rest of the commit window.
+	// each content hash maps to the claim that declares it. This range's rows
+	// join the cached slot set here -- hashed once, at the only durability
+	// boundary -- and the commit rewrites only the slots those rows touch; a
+	// failure here is fatal like the rest of the commit window.
+	r.contentShards.Add(trie.ContentRowsFrom(res.Events))
 	if _, err := r.writeContentShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write content shards: %w", errTrieCommit, err)
 	}
@@ -735,10 +747,10 @@ func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesM
 // reconcileContentShards makes the sharded content view match the trie state on
 // disk before the loop starts. When the shard manifest is bound to the current
 // checkpoint it is left as-is; when it is missing or stale the shards are
-// rebuilt from every verified event -- whose raw values seed() refilled from
-// each range's values.bin -- so an idle daemon still exports them. A cold start
-// has neither state nor coverage to reconcile against; its first range write
-// produces the shards.
+// committed from the slot set seeded from every verified event at startup --
+// whose raw values seed() refilled from each range's values.bin -- so an idle
+// daemon still exports them. A cold start has neither state nor coverage to
+// reconcile against; its first range write produces the shards.
 func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
@@ -754,11 +766,13 @@ func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 	return err
 }
 
-// writeContentShards rewrites the sharded content view bound to the current
-// checkpoint state. Callers sit at a durability boundary: after a range's
-// checkpoint is saved, or after a reconcile rebuilt the shards from coverage.
+// writeContentShards commits the cached slot set bound to the given checkpoint
+// state. Callers sit at a durability boundary: after a range's rows have joined
+// the set and its checkpoint saved, or after a reconcile committed the seeded
+// coverage. Only the slots the set marks dirty are re-committed; the rest keep
+// the previous manifest's entries.
 func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.ContentShardsManifest, error) {
-	m, err := trie.WriteContentShards(trie.Dir(r.cfg.Scan.DataDir), r.events, height, int64(r.ct.Height()), tipHash)
+	m, err := r.contentShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write content shards: %w", err)
 	}

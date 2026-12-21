@@ -101,24 +101,31 @@ func contentSlot(hash string, bits int) int {
 }
 
 // WriteContentShards writes the content view as one file per occupied slot plus
-// its manifest into dir, binding them to height, trieHeight, and tipHash. Only
-// claim_name and update_claim events declare content; supports and spends carry
-// no distinct pointer. A value that decodes malformed is skipped -- the same
-// honesty gap the event log keeps for unparseable claim scripts: one odd
-// historical value must not wedge the daemon. Rows are deduplicated and sorted
-// by hash, kind, name, and claim id, so a rewrite of unchanged coverage commits
-// identical bytes. An unchanged slot keeps the file already on disk instead; a
-// slot whose last row left is pruned. The manifest is written last so it commits
-// to every slot's sha256; each write is atomic, so a crash never leaves a
-// half-written shard set behind a bound manifest.
+// its manifest into dir, binding them to height, trieHeight, and tipHash. It is
+// the cold-path entry point: derive the rows from events in one pass, then
+// commit through a fresh set. The daemon holds a ContentShardSet across its run
+// instead, adding each range's rows so a checkpoint commits only the slots those
+// rows touch. Only claim_name and update_claim events declare content; supports
+// and spends carry no distinct pointer. A value that decodes malformed is
+// skipped -- the same honesty gap the event log keeps for unparseable claim
+// scripts: one odd historical value must not wedge the daemon. Rows are
+// deduplicated and sorted by hash, kind, name, and claim id, so a rewrite of
+// unchanged coverage commits identical bytes. An unchanged slot keeps the file
+// already on disk instead; a slot whose last row left is pruned. The manifest is
+// written last so it commits to every slot's sha256; each write is atomic, so a
+// crash never leaves a half-written shard set behind a bound manifest.
 func WriteContentShards(dir string, events []chain.Event, height, trieHeight int64, tipHash string) (*ContentShardsManifest, error) {
-	return writeContentShardsFile(dir, contentRows(events), height, trieHeight, tipHash)
+	s := NewContentShardSet()
+	s.Add(ContentRowsFrom(events))
+	return s.Write(dir, height, trieHeight, tipHash)
 }
 
-// contentRows decodes each declaring event's value into pointer rows: one row
+// ContentRowsFrom decodes each declaring event's value into pointer rows: one row
 // per content source the claim declares. Identical rows collapse -- a claim's
-// update repeating its original content must not double a pointer.
-func contentRows(events []chain.Event) []ContentPointer {
+// update repeating its original content must not double a pointer. The result is
+// sorted by hash, kind, name, and claim id with duplicates adjacent, the shape
+// ContentShardSet.Add folds further rows into.
+func ContentRowsFrom(events []chain.Event) []ContentPointer {
 	var rows []ContentPointer
 	for _, ev := range events {
 		if (ev.Op != opClaimName && ev.Op != opUpdateClaim) || len(ev.Value) == 0 {
@@ -133,18 +140,7 @@ func contentRows(events []chain.Event) []ContentPointer {
 			rows = append(rows, ContentPointer{Kind: s.Kind, Hash: s.Hash, Name: ev.Name, ClaimID: ev.ClaimID})
 		}
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Hash != rows[j].Hash {
-			return rows[i].Hash < rows[j].Hash
-		}
-		if rows[i].Kind != rows[j].Kind {
-			return rows[i].Kind < rows[j].Kind
-		}
-		if rows[i].Name != rows[j].Name {
-			return rows[i].Name < rows[j].Name
-		}
-		return rows[i].ClaimID < rows[j].ClaimID
-	})
+	sort.Slice(rows, func(i, j int) bool { return lessContentPointer(rows[i], rows[j]) })
 	deduped := make([]ContentPointer, 0, len(rows))
 	for i, r := range rows {
 		if i > 0 && r == rows[i-1] {
@@ -155,17 +151,87 @@ func contentRows(events []chain.Event) []ContentPointer {
 	return deduped
 }
 
-// writeContentShardsFile distributes the pointer rows across the slot files and
-// writes the shard manifest. A slot whose rows hash to the sha256 the previous
-// manifest already records keeps its existing file; the manifest is written last.
-func writeContentShardsFile(dir string, rows []ContentPointer, height, trieHeight int64, tipHash string) (*ContentShardsManifest, error) {
-	bySlot := make(map[int][]ContentPointer)
+// lessContentPointer is the content view's row order: hash, then kind, name,
+// claim id. ContentRowsFrom and ContentShardSet.Add both use it, so buffers
+// built across several Adds land in exactly the order one derivation over their
+// union would.
+func lessContentPointer(a, b ContentPointer) bool {
+	if a.Hash != b.Hash {
+		return a.Hash < b.Hash
+	}
+	if a.Kind != b.Kind {
+		return a.Kind < b.Kind
+	}
+	if a.Name != b.Name {
+		return a.Name < b.Name
+	}
+	return a.ClaimID < b.ClaimID
+}
+
+// ContentShardSet accumulates pointer rows per slot so each checkpoint commits
+// only the slots its newly added rows touched. Add hashes every row once into
+// its slot buffer and keeps the buffer sorted and deduplicated; Write marshals
+// and digests only the dirty slots and reuses the previous manifest's entries
+// for the clean ones, so a full-chain scan does work linear in each range's new
+// rows instead of quadratic in the accumulated coverage. The daemon holds one
+// set for its run: startup seeds it from the verified coverage and each range
+// adds only that range's rows at its durability boundary.
+type ContentShardSet struct {
+	slots map[int][]ContentPointer
+	dirty map[int]bool
+}
+
+// NewContentShardSet returns an empty set ready for Add.
+func NewContentShardSet() *ContentShardSet {
+	return &ContentShardSet{
+		slots: make(map[int][]ContentPointer),
+		dirty: make(map[int]bool),
+	}
+}
+
+// Add folds rows into the set: each row is hashed once into its slot buffer, and
+// every touched slot is re-sorted and deduplicated in lessContentPointer order.
+// Rows added across several calls end up in exactly the buffers one Add over
+// their union would produce -- a claim whose update lands in a later range than
+// its original collapses to one pointer there too. An empty add touches nothing.
+func (s *ContentShardSet) Add(rows []ContentPointer) {
+	touched := make(map[int]struct{}, len(rows))
 	for _, row := range rows {
 		slot := contentSlot(row.Hash, contentShardBits)
-		bySlot[slot] = append(bySlot[slot], row)
+		s.slots[slot] = append(s.slots[slot], row)
+		touched[slot] = struct{}{}
 	}
-	slots := make([]int, 0, len(bySlot))
-	for slot := range bySlot {
+	for slot := range touched {
+		buf := s.slots[slot]
+		sort.Slice(buf, func(i, j int) bool { return lessContentPointer(buf[i], buf[j]) })
+		w := 0
+		for i := 1; i < len(buf); i++ {
+			if buf[i] != buf[w] {
+				w++
+				buf[w] = buf[i]
+			}
+		}
+		s.slots[slot] = buf[:w+1]
+		s.dirty[slot] = true
+	}
+}
+
+// Write commits the set into dir bound to height, trieHeight, and tipHash: one
+// file per occupied slot plus the manifest, written last so it commits to every
+// slot's sha256. Only dirty slots are marshalled and digested; a clean slot whose
+// file is on disk keeps the entry the previous manifest already recorded. A slot
+// whose recomputed bytes match that entry also keeps its file, so an unchanged
+// rewrite commits identical bytes; a missing file is rewritten even when its
+// recorded sha256 still matches. An externally tampered slot is never repaired
+// by an unchanged rewrite -- it fails loudly at lookup until its content changes
+// or the view rebuilds, the same contract the entity shards keep. A slot whose
+// last row left is pruned; only files matching this writer's own naming are
+// removed. Every write is atomic, so a crash never leaves a half-written shard
+// set behind a bound manifest, and the dirty flags clear only once the manifest
+// commits.
+func (s *ContentShardSet) Write(dir string, height, trieHeight int64, tipHash string) (*ContentShardsManifest, error) {
+	slots := make([]int, 0, len(s.slots))
+	for slot := range s.slots {
 		slots = append(slots, slot)
 	}
 	sort.Ints(slots)
@@ -177,21 +243,35 @@ func writeContentShardsFile(dir string, rows []ContentPointer, height, trieHeigh
 		return nil, err
 	}
 
+	count := 0
+	for _, rows := range s.slots {
+		count += len(rows)
+	}
 	m := ContentShardsManifest{
 		Format:     ContentShardsFormat,
 		Height:     height,
 		TrieHeight: trieHeight,
 		TipHash:    tipHash,
 		Bits:       contentShardBits,
-		Count:      len(rows),
+		Count:      count,
 	}
-	// The previous manifest, when usable, lets an unchanged slot keep the file
-	// already on disk instead of committing identical bytes again.
+	// The previous manifest lets a clean slot keep the file already on disk and
+	// its recorded entry instead of committing identical bytes again.
 	prev := loadPrevContentShards(dir)
 
 	m.Slots = make([]ContentShard, 0, len(slots))
 	for _, slot := range slots {
-		rows := bySlot[slot]
+		rows := s.slots[slot]
+		file := contentShardFileName(slot)
+		path := filepath.Join(ContentShardsDir(dir), file)
+		if !s.dirty[slot] {
+			if old, ok := prev[slot]; ok {
+				if _, err := os.Stat(path); err == nil {
+					m.Slots = append(m.Slots, old)
+					continue
+				}
+			}
+		}
 		var buf bytes.Buffer
 		for _, row := range rows {
 			line, err := json.Marshal(row)
@@ -204,13 +284,9 @@ func writeContentShardsFile(dir string, rows []ContentPointer, height, trieHeigh
 		data := buf.Bytes()
 		sum := sha256.Sum256(data)
 		sha := hex.EncodeToString(sum[:])
-		file := contentShardFileName(slot)
-		path := filepath.Join(ContentShardsDir(dir), file)
 		// Slot files are written atomically, so a crash cannot leave a partial
-		// one behind; an unchanged slot's existing file is therefore already
-		// correct. An externally tampered slot is not repaired by an unchanged
-		// rewrite: it fails loudly at lookup until its content changes or the
-		// view rebuilds, the same contract the entity shards keep.
+		// one behind; when the bytes match what the previous manifest records and
+		// the file is present, the existing file is already correct.
 		if old, ok := prev[slot]; ok && old.SHA256 == sha {
 			if _, err := os.Stat(path); err == nil {
 				m.Slots = append(m.Slots, ContentShard{Slot: slot, File: file, Count: len(rows), SHA256: sha})
@@ -255,6 +331,7 @@ func writeContentShardsFile(dir string, rows []ContentPointer, height, trieHeigh
 	if err := writeFileAtomic(ContentShardsManifestPath(dir), md, contentShardsTempPattern); err != nil {
 		return nil, err
 	}
+	s.dirty = make(map[int]bool)
 	return &m, nil
 }
 
