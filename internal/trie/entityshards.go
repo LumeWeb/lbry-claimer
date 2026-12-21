@@ -79,11 +79,7 @@ func WriteEntityShards(dir string, events []chain.Event, winners map[string]Winn
 // Every slot renders on each call, but a slot whose bytes match what the state
 // file already records keeps its existing file; the manifest is written last.
 func writeEntityShardsFile(dir string, rows []Entity, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
-	bySlot := make(map[int][]Entity)
-	for _, row := range rows {
-		slot := shardSlot(entitiesShardDomain, row.Name, entityShardBits)
-		bySlot[slot] = append(bySlot[slot], row)
-	}
+	bySlot := groupShards(rows, entitiesShardDomain, entityShardBits, func(e Entity) string { return e.Name })
 	return commitShards(entityShardView(dir), bySlot, nil, height, trieHeight, tipHash, func(e Entity) string {
 		return e.Name
 	})

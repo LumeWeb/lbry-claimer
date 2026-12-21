@@ -1,8 +1,9 @@
 package trie
 
 import (
+	"maps"
 	"path/filepath"
-	"sort"
+	"slices"
 )
 
 const (
@@ -68,14 +69,8 @@ func winnersShardView(dir string) shardView {
 // write atomic, so a crash never leaves a half-written shard set behind a bound
 // manifest.
 func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
-	names := make([]string, 0, len(winners))
-	for name := range winners {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
 	bySlot := make(map[int][]Winner)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(winners)) {
 		slot := shardSlot(winnersShardDomain, name, shardBits)
 		bySlot[slot] = append(bySlot[slot], winners[name])
 	}

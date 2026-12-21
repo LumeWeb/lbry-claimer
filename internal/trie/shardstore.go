@@ -9,9 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -75,6 +76,19 @@ type shardView struct {
 func shardSlot(domain, key string, bits int) int {
 	h := sha256.Sum256([]byte(domain + key))
 	return int(binary.BigEndian.Uint16(h[:]) & uint16(1<<uint(bits)-1))
+}
+
+// groupShards places every row into the slot its key hashes to, preserving row
+// order within each slot, so a view's rows reach commitShards grouped in the
+// order its writer intends. The winner view builds its own groups: it walks
+// names in sorted order so rows inside a slot stay alphabetical.
+func groupShards[T any](rows []T, domain string, bits int, key func(T) string) map[int][]T {
+	bySlot := make(map[int][]T)
+	for _, row := range rows {
+		slot := shardSlot(domain, key(row), bits)
+		bySlot[slot] = append(bySlot[slot], row)
+	}
+	return bySlot
 }
 
 // slotWidth is the digit width of the largest slot index for the given bit
@@ -217,11 +231,7 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 		return nil, err
 	}
 
-	sorted := make([]int, 0, len(slots))
-	for slot := range slots {
-		sorted = append(sorted, slot)
-	}
-	sort.Ints(sorted)
+	sorted := slices.Sorted(maps.Keys(slots))
 
 	count := 0
 	for _, rows := range slots {
@@ -267,10 +277,6 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 	// absent from the new occupied set so the directory holds exactly one file
 	// per occupied slot after this write. Only files matching this writer's own
 	// naming are removed; temporary files and anything else are left alone.
-	keep := make(map[int]bool, len(slots))
-	for slot := range slots {
-		keep[slot] = true
-	}
 	entries, err := os.ReadDir(v.shardDir)
 	if err != nil {
 		return nil, err
@@ -280,7 +286,10 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 			continue
 		}
 		slot, ok := parseShardFileName(e.Name(), v.bits)
-		if !ok || keep[slot] {
+		if !ok {
+			continue
+		}
+		if _, occupied := slots[slot]; occupied {
 			continue
 		}
 		if err := os.Remove(filepath.Join(v.shardDir, e.Name())); err != nil {

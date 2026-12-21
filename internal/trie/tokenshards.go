@@ -1,6 +1,7 @@
 package trie
 
 import (
+	"cmp"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -297,11 +298,7 @@ func NewTokenShardSet() *TokenShardSet {
 // collapses to one pointer there too, at the newer height. An empty add touches
 // nothing.
 func (s *TokenShardSet) Add(rows []TokenPointer) {
-	fresh := make(map[int][]TokenPointer, len(rows))
-	for _, row := range rows {
-		slot := shardSlot(tokenShardDomain, row.Token, tokenShardBits)
-		fresh[slot] = append(fresh[slot], row)
-	}
+	fresh := groupShards(rows, tokenShardDomain, tokenShardBits, func(p TokenPointer) string { return p.Token })
 	for slot, batch := range fresh {
 		sort.Slice(batch, func(i, j int) bool { return lessTokenPointer(batch[i], batch[j]) })
 		batch = foldTokenRows(batch)
@@ -357,25 +354,13 @@ func mergeTokenBuffers(old, fresh []TokenPointer) []TokenPointer {
 // keys order exactly as the canonical row order does; equal keys differ only in
 // height, which is what the merge collapses on.
 func compareTokenKeys(a, b TokenPointer) int {
-	if a.Token != b.Token {
-		if a.Token < b.Token {
-			return -1
-		}
-		return 1
+	if c := cmp.Compare(a.Token, b.Token); c != 0 {
+		return c
 	}
-	if a.Name != b.Name {
-		if a.Name < b.Name {
-			return -1
-		}
-		return 1
+	if c := cmp.Compare(a.Name, b.Name); c != 0 {
+		return c
 	}
-	if a.ClaimID != b.ClaimID {
-		if a.ClaimID < b.ClaimID {
-			return -1
-		}
-		return 1
-	}
-	return 0
+	return cmp.Compare(a.ClaimID, b.ClaimID)
 }
 
 // Write commits the set into dir bound to height, trieHeight, and tipHash

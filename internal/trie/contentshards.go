@@ -166,20 +166,15 @@ func NewContentShardSet() *ContentShardSet {
 	}
 }
 
-// Add folds rows into the set: each row is hashed once into its slot buffer, and
-// every touched slot is re-sorted and deduplicated in lessContentPointer order.
+// Add folds rows into the set: rows are grouped by slot, each group folds into
+// the slot's buffer, and every touched slot is re-sorted and deduplicated in
+// lessContentPointer order.
 // Rows added across several calls end up in exactly the buffers one Add over
 // their union would produce -- a claim whose update lands in a later range than
 // its original collapses to one pointer there too. An empty add touches nothing.
 func (s *ContentShardSet) Add(rows []ContentPointer) {
-	touched := make(map[int]struct{}, len(rows))
-	for _, row := range rows {
-		slot := shardSlot(contentShardDomain, row.Hash, contentShardBits)
-		s.slots[slot] = append(s.slots[slot], row)
-		touched[slot] = struct{}{}
-	}
-	for slot := range touched {
-		buf := s.slots[slot]
+	for slot, batch := range groupShards(rows, contentShardDomain, contentShardBits, func(p ContentPointer) string { return p.Hash }) {
+		buf := append(s.slots[slot], batch...)
 		sort.Slice(buf, func(i, j int) bool { return lessContentPointer(buf[i], buf[j]) })
 		w := 0
 		for i := 1; i < len(buf); i++ {
