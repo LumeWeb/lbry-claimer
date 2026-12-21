@@ -3,8 +3,6 @@ package daemon
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -1123,7 +1121,7 @@ func TestRunWritesWinnerShards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read winners shards manifest: %v", err)
 	}
-	var m trie.WinnersShardsManifest
+	var m trie.ShardManifest
 	if err := json.Unmarshal(md, &m); err != nil {
 		t.Fatalf("decode winners shards manifest: %v", err)
 	}
@@ -1155,28 +1153,23 @@ func TestRunWritesWinnerShards(t *testing.T) {
 		}
 	}
 
-	// Slot files exist exactly where the manifest lists them, and each hashes to
-	// its entry.
-	listed := make(map[int]bool, len(m.Slots))
-	for _, s := range m.Slots {
-		listed[s.Slot] = true
-		data, err := os.ReadFile(filepath.Join(trie.WinnersShardsDir(trieDir), s.File))
-		if err != nil {
-			t.Fatalf("read shard %s: %v", s.File, err)
-		}
-		sum := sha256.Sum256(data)
-		if got := hex.EncodeToString(sum[:]); got != s.SHA256 {
-			t.Errorf("shard %s hashes to %s, manifest says %s", s.File, got, s.SHA256)
-		}
+	// One shard file per occupied slot: the slim manifest carries no per-slot
+	// list, so occupancy is read from the directory and must match the count.
+	// Dot-prefixed entries are transient writer temps, not shards. The lookup
+	// loop above already verified every slot file against its own header.
+	entries, err := os.ReadDir(trie.WinnersShardsDir(trieDir))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for slot := 0; slot < 1<<uint(m.Bits); slot++ {
-		_, err := os.Stat(filepath.Join(trie.WinnersShardsDir(trieDir), fmt.Sprintf("%04d.jsonl", slot)))
-		if listed[slot] && err != nil {
-			t.Errorf("listed slot %d has no file", slot)
+	shardCount := 0
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
 		}
-		if !listed[slot] && err == nil {
-			t.Errorf("unlisted slot %d has a file", slot)
-		}
+		shardCount++
+	}
+	if shardCount != m.Slots {
+		t.Errorf("winner shard files = %d, manifest slots = %d", shardCount, m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from

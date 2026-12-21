@@ -678,12 +678,12 @@ func (r *Runner) reconcileWinnersShards(ranges []scan.Range) error {
 // checkpoint state. Callers sit at a durability boundary: after a range's
 // checkpoint is saved, or after a reconcile rebuilt the shards from the winner
 // map.
-func (r *Runner) writeWinnersShards(height int64, tipHash string) (*trie.WinnersShardsManifest, error) {
+func (r *Runner) writeWinnersShards(height int64, tipHash string) (*trie.ShardManifest, error) {
 	m, err := trie.WriteWinnersShards(trie.Dir(r.cfg.Scan.DataDir), r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write winners shards: %w", err)
 	}
-	r.log.Info("winner shards written", zap.Int("names", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
+	r.log.Info("winner shards written", zap.Int("names", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
 

@@ -583,9 +583,10 @@ func TestEntitiesBound(t *testing.T) {
 }
 
 // TestWriteWinnersShardsRoundTrip pins that a written shard set places every
-// winner in the slot its name hashes to, lists exactly the occupied slots with
-// matching sha256 and row counts, and binds them to the checkpoint state like
-// the single-file winners view. Unoccupied slots get no file.
+// winner in the slot its name hashes to, leaves exactly one file per occupied
+// slot whose header verifies its sha256 and row count, and binds them to the
+// checkpoint state like the single-file winners view. Unoccupied slots get no
+// file.
 func TestWriteWinnersShardsRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	winners := map[string]Winner{
@@ -601,41 +602,69 @@ func TestWriteWinnersShardsRoundTrip(t *testing.T) {
 		t.Fatalf("manifest = %+v", *m)
 	}
 
-	occupied := make(map[int]bool, len(m.Slots))
-	for _, s := range m.Slots {
-		if occupied[s.Slot] {
-			t.Errorf("slot %d listed twice", s.Slot)
+	occupied := make(map[int]bool)
+	total := 0
+	entries, err := os.ReadDir(WinnersShardsDir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		slot, ok := parseShardFileName(e.Name(), shardBits)
+		if !ok {
+			t.Errorf("unexpected file in winners shards dir: %s", e.Name())
+			continue
 		}
-		occupied[s.Slot] = true
-		data, err := os.ReadFile(filepath.Join(WinnersShardsDir(dir), s.File))
+		if occupied[slot] {
+			t.Errorf("slot %d has two files", slot)
+		}
+		occupied[slot] = true
+		data, err := os.ReadFile(filepath.Join(WinnersShardsDir(dir), e.Name()))
 		if err != nil {
-			t.Fatalf("read shard %s: %v", s.File, err)
+			t.Fatalf("read shard %s: %v", e.Name(), err)
 		}
-		sum := sha256.Sum256(data)
-		if got := hex.EncodeToString(sum[:]); got != s.SHA256 {
-			t.Errorf("shard %s hashes to %s, manifest says %s", s.File, got, s.SHA256)
+		nl := bytes.IndexByte(data, '\n')
+		if nl < 0 {
+			t.Fatalf("shard %s has no self-descriptor line", e.Name())
+		}
+		var header slotHeader
+		if err := json.Unmarshal(data[:nl], &header); err != nil {
+			t.Fatalf("decode shard %s header: %v", e.Name(), err)
+		}
+		sum := sha256.Sum256(data[nl+1:])
+		if got := hex.EncodeToString(sum[:]); got != header.SHA256 {
+			t.Errorf("shard %s hashes to %s, its header says %s", e.Name(), got, header.SHA256)
 		}
 		count := 0
-		dec := json.NewDecoder(bytes.NewReader(data))
+		dec := json.NewDecoder(bytes.NewReader(data[nl+1:]))
 		for dec.More() {
-			var w Winner
-			if err := dec.Decode(&w); err != nil {
-				t.Fatalf("decode winner row in %s: %v", s.File, err)
+			var row Winner
+			if err := dec.Decode(&row); err != nil {
+				t.Fatalf("decode winner row in %s: %v", e.Name(), err)
 			}
 			count++
-			if want := winnerSlot(w.Name, m.Bits); want != s.Slot {
-				t.Errorf("row %q hashes to slot %d but sits in slot %d", w.Name, want, s.Slot)
+			if want := shardSlot(winnersShardDomain, row.Name, m.Bits); want != slot {
+				t.Errorf("row %q hashes to slot %d but sits in slot %d", row.Name, want, slot)
 			}
 		}
-		if count != s.Count {
-			t.Errorf("shard %s holds %d rows, manifest says %d", s.File, count, s.Count)
+		if count != header.Count {
+			t.Errorf("shard %s holds %d rows, its header says %d", e.Name(), count, header.Count)
 		}
+		total += header.Count
+		if fi, err := os.Stat(filepath.Join(WinnersShardsDir(dir), e.Name())); err != nil || fi.Mode().Perm() != 0o644 {
+			t.Errorf("shard %s mode = %v, want 0644", e.Name(), fi.Mode().Perm())
+		}
+	}
+	if total != m.Count {
+		t.Errorf("slot counts sum to %d, manifest says %d", total, m.Count)
+	}
+	if m.Slots != len(occupied) {
+		t.Errorf("manifest slots = %d, files on disk = %d", m.Slots, len(occupied))
 	}
 
 	for name := range winners {
-		slot := winnerSlot(name, shardBits)
+		slot := shardSlot(winnersShardDomain, name, shardBits)
 		if !occupied[slot] {
-			t.Errorf("name %q hashes to slot %d, manifest does not list it", name, slot)
+			t.Errorf("name %q hashes to slot %d but no file sits there", name, slot)
 		}
 	}
 	for slot := 0; slot < 1<<shardBits; slot++ {
@@ -648,28 +677,18 @@ func TestWriteWinnersShardsRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Exported files are world-readable, matching the winners and entities writers.
-	for _, s := range m.Slots {
-		fi, err := os.Stat(filepath.Join(WinnersShardsDir(dir), s.File))
-		if err != nil {
-			t.Fatalf("stat shard %s: %v", s.File, err)
-		}
-		if fi.Mode().Perm() != 0o644 {
-			t.Errorf("shard %s mode = %v, want 0644", s.File, fi.Mode().Perm())
-		}
-	}
 }
 
 // TestWriteWinnersShardsPrunesUnoccupied pins that a rewrite removes the slot
 // files of slots whose last winner left: the departed name's file is gone, the
-// manifest lists exactly the occupied slots of the new write, and the departed
-// name resolves to no winner while the kept one still does.
+// manifest's slot count matches the new write, and the departed name resolves to
+// no winner while the kept one still does.
 func TestWriteWinnersShardsPrunesUnoccupied(t *testing.T) {
 	dir := t.TempDir()
 	keepName := "alpha"
 	dropName := ""
 	for _, cand := range []string{"beta", "gamma", "delta", "epsilon"} {
-		if winnerSlot(cand, shardBits) != winnerSlot(keepName, shardBits) {
+		if shardSlot(winnersShardDomain, cand, shardBits) != shardSlot(winnersShardDomain, keepName, shardBits) {
 			dropName = cand
 			break
 		}
@@ -685,7 +704,7 @@ func TestWriteWinnersShardsPrunesUnoccupied(t *testing.T) {
 	if _, err := WriteWinnersShards(dir, first, 10, 3, "tip-a"); err != nil {
 		t.Fatalf("first write: %v", err)
 	}
-	dropSlot := winnerSlot(dropName, shardBits)
+	dropSlot := shardSlot(winnersShardDomain, dropName, shardBits)
 	dropPath := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, dropSlot))
 	if _, err := os.Stat(dropPath); err != nil {
 		t.Fatalf("departed name's slot file missing before second write: %v", err)
@@ -698,10 +717,8 @@ func TestWriteWinnersShardsPrunesUnoccupied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second write: %v", err)
 	}
-	for _, s := range m2.Slots {
-		if s.Slot == dropSlot {
-			t.Errorf("departed name's slot %d still listed in the manifest", s.Slot)
-		}
+	if m2.Slots != 1 || m2.Count != 1 {
+		t.Errorf("second write manifest = slots %d count %d, want 1 and 1: departed slot pruned", m2.Slots, m2.Count)
 	}
 	if _, err := os.Stat(dropPath); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("stale slot file survived the prune (stat err: %v)", err)
@@ -715,17 +732,17 @@ func TestWriteWinnersShardsPrunesUnoccupied(t *testing.T) {
 }
 
 // TestWriteWinnersShardsSkipUnchanged pins what an unchanged rewrite does not
-// repair. A slot whose rows hash to the sha256 the previous manifest already
-// records keeps its existing file even when that file's bytes were tampered
-// with: the write skips it, and LookupWinner fails loudly on the sha256 check.
-// A deleted slot file is rewritten because the stat check fails, and a slot
-// whose rows changed is always rewritten.
+// repair. A slot whose rows hash to the sha256 the state file already records
+// keeps its existing file even when that file's body was tampered with: the
+// write skips it, and LookupWinner fails loudly on the header check. A deleted
+// slot file is rewritten because the stat check fails, and a slot whose rows
+// changed is always rewritten.
 func TestWriteWinnersShardsSkipUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	keepName := "alpha"
 	otherName := ""
 	for _, cand := range []string{"beta", "gamma", "delta", "epsilon"} {
-		if winnerSlot(cand, shardBits) != winnerSlot(keepName, shardBits) {
+		if shardSlot(winnersShardDomain, cand, shardBits) != shardSlot(winnersShardDomain, keepName, shardBits) {
 			otherName = cand
 			break
 		}
@@ -741,21 +758,25 @@ func TestWriteWinnersShardsSkipUnchanged(t *testing.T) {
 		t.Fatalf("first write: %v", err)
 	}
 
-	// Tamper with the kept name's slot file; its bytes no longer match what the
-	// manifest records.
-	keepSlot := winnerSlot(keepName, shardBits)
-	keepPath := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, keepSlot))
+	// Tamper with the kept name's slot file; its body no longer matches what the
+	// state file records. The tamper flips a body byte, not the header line.
+	keepPath := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, shardSlot(winnersShardDomain, keepName, shardBits)))
 	data, err := os.ReadFile(keepPath)
 	if err != nil {
 		t.Fatalf("read kept slot: %v", err)
 	}
-	data[0] ^= 0xFF
+	nl := bytes.IndexByte(data, '\n')
+	if nl < 0 {
+		t.Fatal("kept slot has no self-descriptor line")
+	}
+	data[nl+1] ^= 0xFF
 	if err := os.WriteFile(keepPath, data, 0o644); err != nil {
 		t.Fatalf("tamper kept slot: %v", err)
 	}
 
 	// Rewrite the same winners at a new checkpoint. The kept name's rows are
-	// unchanged, so its tampered file is skipped and lookup fails on the sha256.
+	// unchanged, so its tampered file is skipped and lookup fails on the header
+	// check.
 	if _, err := WriteWinnersShards(dir, winners, 20, 4, "tip-b"); err != nil {
 		t.Fatalf("second write: %v", err)
 	}
@@ -765,8 +786,8 @@ func TestWriteWinnersShardsSkipUnchanged(t *testing.T) {
 
 	// Delete the other name's slot file: the stat check fails, so the rewrite
 	// puts it back.
-	otherSlot := winnerSlot(otherName, shardBits)
-	if err := os.Remove(filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, otherSlot))); err != nil {
+	otherPath := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, shardSlot(winnersShardDomain, otherName, shardBits)))
+	if err := os.Remove(otherPath); err != nil {
 		t.Fatalf("remove other slot: %v", err)
 	}
 	if _, err := WriteWinnersShards(dir, winners, 30, 5, "tip-c"); err != nil {
@@ -793,8 +814,9 @@ func TestWriteWinnersShardsSkipUnchanged(t *testing.T) {
 
 // TestLookupWinner pins that a reader finds each winner through its hashed
 // slot, sees no winner for an absent name without an error, and never trusts a
-// tampered slot file: flipping one byte makes the sha256 check fire instead of
-// returning altered rows. A missing slot file is an error too.
+// tampered slot file: flipping one body byte makes the header check fire instead
+// of returning altered rows. A missing slot file reads as no winner, matching
+// every other view: occupancy is file existence under the slim manifest.
 func TestLookupWinner(t *testing.T) {
 	dir := t.TempDir()
 	winners := map[string]Winner{
@@ -802,8 +824,7 @@ func TestLookupWinner(t *testing.T) {
 		"beta":  {Name: "beta", ClaimID: "b", TxID: "2", Vout: 1, Amount: 20},
 		"gamma": {Name: "gamma", ClaimID: "g", TxID: "3", Vout: 2, Amount: 30},
 	}
-	m, err := WriteWinnersShards(dir, winners, 100, 5, "tiphash")
-	if err != nil {
+	if _, err := WriteWinnersShards(dir, winners, 100, 5, "tiphash"); err != nil {
 		t.Fatalf("WriteWinnersShards: %v", err)
 	}
 
@@ -821,47 +842,39 @@ func TestLookupWinner(t *testing.T) {
 		t.Errorf("LookupWinner(absent) = (%v, %v), want not found without error", ok, err)
 	}
 
-	// Tamper with the first listed slot: a lookup that resolves to it must fail.
-	first := m.Slots[0]
-	tampered := ""
-	for name := range winners {
-		if winnerSlot(name, m.Bits) == first.Slot {
-			tampered = name
-			break
-		}
-	}
-	if tampered == "" {
-		t.Fatal("no written name hashes to the first listed slot")
-	}
-	path := filepath.Join(WinnersShardsDir(dir), first.File)
+	// Tamper with alpha's slot file: a lookup that resolves to it must fail.
+	// The tamper flips a body byte, not the header line.
+	path := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, shardSlot(winnersShardDomain, "alpha", shardBits)))
 	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read shard %s: %v", first.File, err)
+		t.Fatalf("read shard: %v", err)
 	}
-	data[0] ^= 0xFF
+	nl := bytes.IndexByte(data, '\n')
+	if nl < 0 {
+		t.Fatal("shard has no self-descriptor line")
+	}
+	data[nl+1] ^= 0xFF
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := LookupWinner(dir, tampered); err == nil {
-		t.Error("tampered shard accepted; sha256 check did not fire")
+	if _, _, err := LookupWinner(dir, "alpha"); err == nil {
+		t.Error("tampered shard accepted; header check did not fire")
 	}
 
-	// A missing slot file is an error too, not a silent no-winner.
-	if len(m.Slots) > 1 {
-		second := m.Slots[1]
-		missing := ""
-		for name := range winners {
-			if winnerSlot(name, m.Bits) == second.Slot {
-				missing = name
-				break
-			}
-		}
-		if err := os.Remove(filepath.Join(WinnersShardsDir(dir), second.File)); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := LookupWinner(dir, missing); err == nil {
-			t.Error("missing shard accepted; want a read error")
-		}
+	// A missing slot file reads as no winner rather than an error: occupancy is
+	// file existence under the slim manifest, so a deleted file cannot be
+	// listed -- every view resolves it the same way. Checked against a fresh
+	// write so the tampered slot above does not interfere.
+	missDir := filepath.Join(t.TempDir(), "missing")
+	if _, err := WriteWinnersShards(missDir, winners, 100, 5, "tiphash"); err != nil {
+		t.Fatal(err)
+	}
+	betaSlot := shardSlot(winnersShardDomain, "beta", shardBits)
+	if err := os.Remove(filepath.Join(WinnersShardsDir(missDir), shardFileName(shardBits, betaSlot))); err != nil {
+		t.Fatal(err)
+	}
+	if w, ok, err := LookupWinner(missDir, "beta"); ok || err != nil {
+		t.Errorf("missing slot file: want no winner without error, got winner=%+v ok=%v err=%v", w, ok, err)
 	}
 
 	// A manifest whose layout disagrees with the writer's must fail loudly;
@@ -875,7 +888,7 @@ func TestLookupWinner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sm WinnersShardsManifest
+	var sm ShardManifest
 	if err := json.Unmarshal(md, &sm); err != nil {
 		t.Fatal(err)
 	}
@@ -899,8 +912,7 @@ func TestLookupWinner(t *testing.T) {
 func TestWinnersShardsBound(t *testing.T) {
 	dir := t.TempDir()
 	winners := map[string]Winner{"alpha": {Name: "alpha", ClaimID: "a", TxID: "1"}}
-	m, err := WriteWinnersShards(dir, winners, 10, 3, "tip")
-	if err != nil {
+	if _, err := WriteWinnersShards(dir, winners, 10, 3, "tip"); err != nil {
 		t.Fatal(err)
 	}
 	if !WinnersShardsBound(dir, 10, 3, "tip") {
@@ -916,12 +928,29 @@ func TestWinnersShardsBound(t *testing.T) {
 		t.Error("tip hash mismatch reported bound")
 	}
 
-	path := filepath.Join(WinnersShardsDir(dir), m.Slots[0].File)
+	entries, err := os.ReadDir(WinnersShardsDir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var path string
+	for _, e := range entries {
+		if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			path = filepath.Join(WinnersShardsDir(dir), e.Name())
+			break
+		}
+	}
+	if path == "" {
+		t.Fatal("no shard file on disk")
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data[0] ^= 0xFF
+	nl := bytes.IndexByte(data, '\n')
+	if nl < 0 {
+		t.Fatal("shard has no self-descriptor line")
+	}
+	data[nl+1] ^= 0xFF
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -941,8 +970,8 @@ func TestWinnersShardsBound(t *testing.T) {
 // inside the slot count for any name, including the empty one.
 func TestWinnerSlotDeterministic(t *testing.T) {
 	for _, name := range []string{"", "alpha", "beta", fixtureName} {
-		s := winnerSlot(name, shardBits)
-		if again := winnerSlot(name, shardBits); s != again {
+		s := shardSlot(winnersShardDomain, name, shardBits)
+		if again := shardSlot(winnersShardDomain, name, shardBits); s != again {
 			t.Errorf("slot for %q unstable: %d then %d", name, s, again)
 		}
 		if s < 0 || s >= 1<<shardBits {
