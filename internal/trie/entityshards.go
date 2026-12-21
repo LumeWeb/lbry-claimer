@@ -279,6 +279,9 @@ func LookupEntity(dir, name string) (Entity, bool, error) {
 	if err := json.Unmarshal(md, &m); err != nil {
 		return Entity{}, false, fmt.Errorf("decode entity shards manifest: %w", err)
 	}
+	if m.Format != EntityShardsFormat || m.Bits != entityShardBits {
+		return Entity{}, false, fmt.Errorf("entity shards manifest format %q bits %d, want %q with %d bits", m.Format, m.Bits, EntityShardsFormat, entityShardBits)
+	}
 	slot := entitySlot(name, m.Bits)
 	var entry *EntityShard
 	for i := range m.Slots {
