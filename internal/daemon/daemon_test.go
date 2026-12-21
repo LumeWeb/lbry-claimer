@@ -37,6 +37,24 @@ func fixtureConfig(t *testing.T) *config.Config {
 	return cfg
 }
 
+// countShardFiles counts the shard files in dir: directories and dot-prefixed
+// transient writer temps are not shards. Under the slim manifest, occupancy is
+// read from the directory itself.
+func countShardFiles(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, e := range entries {
+		if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			count++
+		}
+	}
+	return count
+}
+
 func TestRunWritesVerifiedRanges(t *testing.T) {
 	cfg := fixtureConfig(t)
 	src, err := Source(cfg)
@@ -1155,21 +1173,9 @@ func TestRunWritesWinnerShards(t *testing.T) {
 
 	// One shard file per occupied slot: the slim manifest carries no per-slot
 	// list, so occupancy is read from the directory and must match the count.
-	// Dot-prefixed entries are transient writer temps, not shards. The lookup
-	// loop above already verified every slot file against its own header.
-	entries, err := os.ReadDir(trie.WinnersShardsDir(trieDir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	shardCount := 0
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		shardCount++
-	}
-	if shardCount != m.Slots {
-		t.Errorf("winner shard files = %d, manifest slots = %d", shardCount, m.Slots)
+	// The lookup loop above already verified every slot file against its own header.
+	if got := countShardFiles(t, trie.WinnersShardsDir(trieDir)); got != m.Slots {
+		t.Errorf("winner shard files = %d, manifest slots = %d", got, m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from
@@ -1299,21 +1305,9 @@ func TestRunWritesEntityShards(t *testing.T) {
 
 	// One shard file per occupied slot: the slim manifest carries no per-slot
 	// list, so occupancy is read from the directory and must match the count.
-	// Dot-prefixed entries are transient writer temps, not shards. The lookup
-	// loop above already verified every slot file against its own header.
-	entries, err := os.ReadDir(trie.EntityShardsDir(trieDir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	shardCount := 0
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		shardCount++
-	}
-	if shardCount != m.Slots {
-		t.Errorf("entity shard files = %d, manifest slots = %d", shardCount, m.Slots)
+	// The lookup loop above already verified every slot file against its own header.
+	if got := countShardFiles(t, trie.EntityShardsDir(trieDir)); got != m.Slots {
+		t.Errorf("entity shard files = %d, manifest slots = %d", got, m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from
@@ -1549,12 +1543,8 @@ func TestRunWritesContentShards(t *testing.T) {
 
 	// One shard file per occupied slot: the slim manifest carries no per-slot
 	// list, so occupancy is read from the directory and must match the count.
-	entries, err := os.ReadDir(trie.ContentShardsDir(trieDir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != m.Slots {
-		t.Errorf("content shard files = %d, manifest slots = %d", len(entries), m.Slots)
+	if got := countShardFiles(t, trie.ContentShardsDir(trieDir)); got != m.Slots {
+		t.Errorf("content shard files = %d, manifest slots = %d", got, m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from

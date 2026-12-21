@@ -602,58 +602,21 @@ func TestWriteWinnersShardsRoundTrip(t *testing.T) {
 		t.Fatalf("manifest = %+v", *m)
 	}
 
-	occupied := make(map[int]bool)
-	total := 0
-	entries, err := os.ReadDir(WinnersShardsDir(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		slot, ok := parseShardFileName(e.Name(), shardBits)
-		if !ok {
-			t.Errorf("unexpected file in winners shards dir: %s", e.Name())
-			continue
-		}
-		if occupied[slot] {
-			t.Errorf("slot %d has two files", slot)
-		}
-		occupied[slot] = true
-		data, err := os.ReadFile(filepath.Join(WinnersShardsDir(dir), e.Name()))
-		if err != nil {
-			t.Fatalf("read shard %s: %v", e.Name(), err)
-		}
-		nl := bytes.IndexByte(data, '\n')
-		if nl < 0 {
-			t.Fatalf("shard %s has no self-descriptor line", e.Name())
-		}
-		var header slotHeader
-		if err := json.Unmarshal(data[:nl], &header); err != nil {
-			t.Fatalf("decode shard %s header: %v", e.Name(), err)
-		}
-		sum := sha256.Sum256(data[nl+1:])
-		if got := hex.EncodeToString(sum[:]); got != header.SHA256 {
-			t.Errorf("shard %s hashes to %s, its header says %s", e.Name(), got, header.SHA256)
-		}
+	occupied, total := verifyShardFiles(t, WinnersShardsDir(dir), shardBits, func(name string, slot int, body []byte) int {
 		count := 0
-		dec := json.NewDecoder(bytes.NewReader(data[nl+1:]))
+		dec := json.NewDecoder(bytes.NewReader(body))
 		for dec.More() {
 			var row Winner
 			if err := dec.Decode(&row); err != nil {
-				t.Fatalf("decode winner row in %s: %v", e.Name(), err)
+				t.Fatalf("decode winner row in %s: %v", name, err)
 			}
 			count++
-			if want := shardSlot(winnersShardDomain, row.Name, m.Bits); want != slot {
+			if want := shardSlot(winnersShardDomain, row.Name, shardBits); want != slot {
 				t.Errorf("row %q hashes to slot %d but sits in slot %d", row.Name, want, slot)
 			}
 		}
-		if count != header.Count {
-			t.Errorf("shard %s holds %d rows, its header says %d", e.Name(), count, header.Count)
-		}
-		total += header.Count
-		if fi, err := os.Stat(filepath.Join(WinnersShardsDir(dir), e.Name())); err != nil || fi.Mode().Perm() != 0o644 {
-			t.Errorf("shard %s mode = %v, want 0644", e.Name(), fi.Mode().Perm())
-		}
-	}
+		return count
+	})
 	if total != m.Count {
 		t.Errorf("slot counts sum to %d, manifest says %d", total, m.Count)
 	}
@@ -759,20 +722,9 @@ func TestWriteWinnersShardsSkipUnchanged(t *testing.T) {
 	}
 
 	// Tamper with the kept name's slot file; its body no longer matches what the
-	// state file records. The tamper flips a body byte, not the header line.
+	// state file records.
 	keepPath := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, shardSlot(winnersShardDomain, keepName, shardBits)))
-	data, err := os.ReadFile(keepPath)
-	if err != nil {
-		t.Fatalf("read kept slot: %v", err)
-	}
-	nl := bytes.IndexByte(data, '\n')
-	if nl < 0 {
-		t.Fatal("kept slot has no self-descriptor line")
-	}
-	data[nl+1] ^= 0xFF
-	if err := os.WriteFile(keepPath, data, 0o644); err != nil {
-		t.Fatalf("tamper kept slot: %v", err)
-	}
+	tamperBody(t, keepPath)
 
 	// Rewrite the same winners at a new checkpoint. The kept name's rows are
 	// unchanged, so its tampered file is skipped and lookup fails on the header
@@ -843,20 +795,8 @@ func TestLookupWinner(t *testing.T) {
 	}
 
 	// Tamper with alpha's slot file: a lookup that resolves to it must fail.
-	// The tamper flips a body byte, not the header line.
 	path := filepath.Join(WinnersShardsDir(dir), shardFileName(shardBits, shardSlot(winnersShardDomain, "alpha", shardBits)))
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read shard: %v", err)
-	}
-	nl := bytes.IndexByte(data, '\n')
-	if nl < 0 {
-		t.Fatal("shard has no self-descriptor line")
-	}
-	data[nl+1] ^= 0xFF
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	tamperBody(t, path)
 	if _, _, err := LookupWinner(dir, "alpha"); err == nil {
 		t.Error("tampered shard accepted; header check did not fire")
 	}
@@ -942,18 +882,7 @@ func TestWinnersShardsBound(t *testing.T) {
 	if path == "" {
 		t.Fatal("no shard file on disk")
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nl := bytes.IndexByte(data, '\n')
-	if nl < 0 {
-		t.Fatal("shard has no self-descriptor line")
-	}
-	data[nl+1] ^= 0xFF
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	tamperBody(t, path)
 	if !WinnersShardsBound(dir, 10, 3, "tip") {
 		t.Error("slot tamper flipped the manifest-only bound check")
 	}
@@ -1020,48 +949,17 @@ func TestWriteEntityShardsRoundTrip(t *testing.T) {
 			*m, EntityShardsFormat, entityShardBits)
 	}
 
-	occupied := make(map[int]bool)
-	total := 0
-	entries, err := os.ReadDir(EntityShardsDir(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		slot, ok := parseShardFileName(e.Name(), entityShardBits)
-		if !ok {
-			t.Errorf("unexpected file in entity shards dir: %s", e.Name())
-			continue
-		}
-		if occupied[slot] {
-			t.Errorf("slot %d has two files", slot)
-		}
-		occupied[slot] = true
-		data, err := os.ReadFile(filepath.Join(EntityShardsDir(dir), e.Name()))
-		if err != nil {
-			t.Fatalf("read shard %s: %v", e.Name(), err)
-		}
-		nl := bytes.IndexByte(data, '\n')
-		if nl < 0 {
-			t.Fatalf("shard %s has no self-descriptor line", e.Name())
-		}
-		var header slotHeader
-		if err := json.Unmarshal(data[:nl], &header); err != nil {
-			t.Fatalf("decode shard %s header: %v", e.Name(), err)
-		}
-		sum := sha256.Sum256(data[nl+1:])
-		if got := hex.EncodeToString(sum[:]); got != header.SHA256 {
-			t.Errorf("shard %s hashes to %s, its header says %s", e.Name(), got, header.SHA256)
-		}
+	occupied, total := verifyShardFiles(t, EntityShardsDir(dir), entityShardBits, func(name string, slot int, body []byte) int {
 		count := 0
 		prevName := ""
-		dec := json.NewDecoder(bytes.NewReader(data[nl+1:]))
+		dec := json.NewDecoder(bytes.NewReader(body))
 		for dec.More() {
 			var row Entity
 			if err := dec.Decode(&row); err != nil {
-				t.Fatalf("decode entity row in %s: %v", e.Name(), err)
+				t.Fatalf("decode entity row in %s: %v", name, err)
 			}
 			count++
-			if want := shardSlot(entitiesShardDomain, row.Name, m.Bits); want != slot {
+			if want := shardSlot(entitiesShardDomain, row.Name, entityShardBits); want != slot {
 				t.Errorf("row %q hashes to slot %d but sits in slot %d", row.Name, want, slot)
 			}
 			if count > 1 && row.Name < prevName {
@@ -1079,14 +977,8 @@ func TestWriteEntityShardsRoundTrip(t *testing.T) {
 				}
 			}
 		}
-		if count != header.Count {
-			t.Errorf("shard %s holds %d rows, its header says %d", e.Name(), count, header.Count)
-		}
-		total += header.Count
-		if fi, err := os.Stat(filepath.Join(EntityShardsDir(dir), e.Name())); err != nil || fi.Mode().Perm() != 0o644 {
-			t.Errorf("shard %s mode = %v, want 0644", e.Name(), fi.Mode().Perm())
-		}
-	}
+		return count
+	})
 	if total != m.Count {
 		t.Errorf("slot counts sum to %d, manifest says %d", total, m.Count)
 	}
@@ -1192,20 +1084,9 @@ func TestWriteEntityShardsSkipUnchanged(t *testing.T) {
 	}
 
 	// Tamper with the kept name's slot file; its body no longer matches what the
-	// state file records. The tamper flips a body byte, not the header line.
+	// state file records.
 	keepPath := filepath.Join(EntityShardsDir(dir), shardFileName(entityShardBits, shardSlot(entitiesShardDomain, keepName, entityShardBits)))
-	data, err := os.ReadFile(keepPath)
-	if err != nil {
-		t.Fatalf("read kept slot: %v", err)
-	}
-	nl := bytes.IndexByte(data, '\n')
-	if nl < 0 {
-		t.Fatal("kept slot has no self-descriptor line")
-	}
-	data[nl+1] ^= 0xFF
-	if err := os.WriteFile(keepPath, data, 0o644); err != nil {
-		t.Fatalf("tamper kept slot: %v", err)
-	}
+	tamperBody(t, keepPath)
 
 	// Rewrite the same state at a new checkpoint. The kept name's rows are
 	// unchanged, so its tampered file is skipped and lookup fails on the sha256.
@@ -1288,20 +1169,8 @@ func TestLookupEntity(t *testing.T) {
 	}
 
 	// Tamper with alpha's slot file: a lookup that resolves to it must fail.
-	// The tamper flips a body byte, not the header line.
 	path := filepath.Join(EntityShardsDir(dir), shardFileName(entityShardBits, shardSlot(entitiesShardDomain, "alpha", entityShardBits)))
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read shard: %v", err)
-	}
-	nl := bytes.IndexByte(data, '\n')
-	if nl < 0 {
-		t.Fatal("shard has no self-descriptor line")
-	}
-	data[nl+1] ^= 0xFF
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	tamperBody(t, path)
 	if _, _, err := LookupEntity(dir, "alpha"); err == nil {
 		t.Error("tampered shard accepted; header check did not fire")
 	}
@@ -1393,18 +1262,7 @@ func TestEntityShardsBound(t *testing.T) {
 	if path == "" {
 		t.Fatal("no shard file on disk")
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nl := bytes.IndexByte(data, '\n')
-	if nl < 0 {
-		t.Fatal("shard has no self-descriptor line")
-	}
-	data[nl+1] ^= 0xFF
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	tamperBody(t, path)
 	if !EntityShardsBound(dir, 10, 3, "tip") {
 		t.Error("tampered slot reported unbound; the bound check should read only the manifest")
 	}
