@@ -145,65 +145,18 @@ func lessContentPointer(a, b ContentPointer) bool {
 	return a.ClaimID < b.ClaimID
 }
 
-// ContentShardSet accumulates pointer rows per slot so each checkpoint commits
-// only the slots its newly added rows touched. Add hashes every row once into
-// its slot buffer and keeps the buffer sorted and deduplicated; Write marshals
-// and digests only the dirty slots and keeps the files the state file records
-// for the clean ones, so a full-chain scan does work linear in each range's new
-// rows instead of quadratic in the accumulated coverage. The daemon holds one
-// set for its run: startup seeds it from the verified coverage and each range
-// adds only that range's rows at its durability boundary.
-type ContentShardSet struct {
-	slots map[int][]ContentPointer
-	dirty map[int]bool
-}
+// ContentShardSet is the content view's incremental slot buffers. The fold and
+// commit live in SlotSet in shardstore.go, owned once for every view whose fold
+// is that loop; this file keeps the view's rows, derivation, comparator, and
+// identities beside it.
+type ContentShardSet = SlotSet[ContentPointer]
 
 // NewContentShardSet returns an empty set ready for Add.
 func NewContentShardSet() *ContentShardSet {
-	return &ContentShardSet{
-		slots: make(map[int][]ContentPointer),
-		dirty: make(map[int]bool),
-	}
-}
-
-// Add folds rows into the set: rows are grouped by slot, each group folds into
-// the slot's buffer, and every touched slot is re-sorted and deduplicated in
-// lessContentPointer order.
-// Rows added across several calls end up in exactly the buffers one Add over
-// their union would produce -- a claim whose update lands in a later range than
-// its original collapses to one pointer there too. An empty add touches nothing.
-func (s *ContentShardSet) Add(rows []ContentPointer) {
-	for slot, batch := range groupShards(rows, contentShardDomain, contentShardBits, func(p ContentPointer) string { return p.Hash }) {
-		buf := append(s.slots[slot], batch...)
-		sort.Slice(buf, func(i, j int) bool { return lessContentPointer(buf[i], buf[j]) })
-		w := 0
-		for i := 1; i < len(buf); i++ {
-			if buf[i] != buf[w] {
-				w++
-				buf[w] = buf[i]
-			}
-		}
-		s.slots[slot] = buf[:w+1]
-		s.dirty[slot] = true
-	}
-}
-
-// Write commits the set into dir bound to height, trieHeight, and tipHash
-// through the shared shard primitives in shardstore.go: one self-describing file
-// per occupied slot, the state file recording every occupied slot's body sha256,
-// and the slim manifest last. Only dirty slots are marshalled and digested; a
-// clean slot whose file is on disk keeps it as-is, tampered files included -- an
-// unchanged rewrite never repairs them. The dirty flags clear only once the
-// commit succeeds.
-func (s *ContentShardSet) Write(dir string, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
-	m, err := commitShards(contentShardView(dir), s.slots, s.dirty, height, trieHeight, tipHash, func(p ContentPointer) string {
-		return p.Hash
-	})
-	if err != nil {
-		return nil, err
-	}
-	s.dirty = make(map[int]bool)
-	return m, nil
+	return newSlotSet(contentShardView, contentShardDomain, contentShardBits,
+		func(p ContentPointer) string { return p.Hash },
+		lessContentPointer,
+		func(a, b ContentPointer) bool { return a == b })
 }
 
 // ContentShardsBound reports whether the sharded content view in dir is bound to
