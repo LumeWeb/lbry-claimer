@@ -150,12 +150,7 @@ func NewUriShardSet() *UriShardSet {
 }
 
 // UriShardsBound reports whether the sharded uri view in dir is bound to the
-// given checkpoint state: its manifest matches height, trieHeight, and tipHash.
-// Like the other shard bounds it reads only the manifest -- re-hashing slot
-// files would read every shard on every start; LookupURI verifies each slot
-// against its own header when a reader fetches it instead. A missing or stale
-// manifest is not bound; the daemon rebuilds rather than fails. The daemon never
-// reads shard rows back, so nothing decodes them here.
+// given checkpoint state.
 func UriShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return uriShardView(dir).bound(height, trieHeight, tipHash)
 }

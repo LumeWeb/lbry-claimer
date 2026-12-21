@@ -434,9 +434,8 @@ func hasNamePrefix(name, lowerQuery string) bool {
 	return strings.HasPrefix(strings.ToLower(name), lowerQuery)
 }
 
-// NameShardsBound reports whether the directory's manifest is bound to the given
-// checkpoint state. It reads only the manifest; the daemon rebuilds a view that is
-// missing or stale rather than failing.
+// NameShardsBound reports whether the name directory's manifest in dir is bound
+// to the given checkpoint state.
 func NameShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return boundTriple(NameShardsManifestPath(dir), height, trieHeight, tipHash)
 }

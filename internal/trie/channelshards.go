@@ -285,9 +285,8 @@ func LookupChannel(dir, channelID string) ([]ChannelPointer, error) {
 	})
 }
 
-// ChannelShardsBound reports whether the view's manifest is bound to the given
-// checkpoint state. It reads only the manifest; the daemon rebuilds a view that
-// is missing or stale rather than failing.
+// ChannelShardsBound reports whether the sharded channel view in dir is bound to
+// the given checkpoint state.
 func ChannelShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return channelShardView(dir).bound(height, trieHeight, tipHash)
 }
