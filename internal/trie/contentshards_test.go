@@ -1,6 +1,8 @@
 package trie
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -15,7 +17,7 @@ import (
 
 // fakeHash builds a 64-character hex string from a prefix, the shape real
 // content sources carry. Tests never hardcode slot numbers: every assertion
-// resolves through contentSlot.
+// resolves through shardSlot.
 func fakeHash(prefix string) string {
 	if len(prefix) > 64 {
 		panic("prefix longer than 64")
@@ -31,10 +33,10 @@ func jsonValue(sources string) []byte {
 
 func TestContentSlotDeterministic(t *testing.T) {
 	for _, h := range []string{"aa", "bb", strings.Repeat("ff", 32)} {
-		a := contentSlot(h, contentShardBits)
-		b := contentSlot(h, contentShardBits)
+		a := shardSlot(contentShardDomain, h, contentShardBits)
+		b := shardSlot(contentShardDomain, h, contentShardBits)
 		if a != b || a < 0 || a >= 1<<contentShardBits {
-			t.Errorf("contentSlot(%q) = %d then %d, want stable in [0, %d)", h, a, b, 1<<contentShardBits)
+			t.Errorf("shardSlot(%q) = %d then %d, want stable in [0, %d)", h, a, b, 1<<contentShardBits)
 		}
 	}
 }
@@ -77,39 +79,68 @@ func TestWriteContentShardsRoundTrip(t *testing.T) {
 		t.Errorf("manifest count = %d, want 3 pointer rows", m.Count)
 	}
 
-	listed := make(map[int]bool, len(m.Slots))
+	listed := make(map[int]bool)
 	total := 0
-	for _, s := range m.Slots {
-		listed[s.Slot] = true
-		total += s.Count
-		data, err := os.ReadFile(filepath.Join(ContentShardsDir(dir), s.File))
-		if err != nil {
-			t.Fatalf("read shard %s: %v", s.File, err)
+	entries, err := os.ReadDir(ContentShardsDir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		slot, ok := parseShardFileName(e.Name(), contentShardBits)
+		if !ok {
+			t.Errorf("unexpected file in content shards dir: %s", e.Name())
+			continue
 		}
-		if info, err := os.Stat(filepath.Join(ContentShardsDir(dir), s.File)); err != nil || info.Mode().Perm() != 0o644 {
-			t.Errorf("shard %s mode = %v, want 0644", s.File, info.Mode().Perm())
+		data, err := os.ReadFile(filepath.Join(ContentShardsDir(dir), e.Name()))
+		if err != nil {
+			t.Fatalf("read shard %s: %v", e.Name(), err)
+		}
+		if info, err := os.Stat(filepath.Join(ContentShardsDir(dir), e.Name())); err != nil || info.Mode().Perm() != 0o644 {
+			t.Errorf("shard %s mode = %v, want 0644", e.Name(), info.Mode().Perm())
+		}
+		parts := strings.SplitN(string(data), "\n", 2)
+		if len(parts) != 2 {
+			t.Fatalf("shard %s has no body after its header", e.Name())
+		}
+		var header slotHeader
+		if err := json.Unmarshal([]byte(parts[0]), &header); err != nil {
+			t.Fatalf("decode shard %s header: %v", e.Name(), err)
+		}
+		sum := sha256.Sum256([]byte(parts[1]))
+		if got := hex.EncodeToString(sum[:]); got != header.SHA256 {
+			t.Errorf("shard %s hashes to %s, header says %s", e.Name(), got, header.SHA256)
 		}
 		var prev string
-		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		rows := 0
+		for _, line := range strings.Split(strings.TrimSpace(parts[1]), "\n") {
 			var p ContentPointer
 			if err := json.Unmarshal([]byte(line), &p); err != nil {
-				t.Fatalf("decode row in %s: %v", s.File, err)
+				t.Fatalf("decode row in %s: %v", e.Name(), err)
 			}
 			if prev != "" && p.Hash < prev {
-				t.Errorf("shard %s rows not sorted by hash: %q before %q", s.File, prev, p.Hash)
+				t.Errorf("shard %s rows not sorted by hash: %q before %q", e.Name(), prev, p.Hash)
 			}
 			prev = p.Hash
-			if got := contentSlot(p.Hash, contentShardBits); got != s.Slot {
-				t.Errorf("row %q placed in slot %d, want %d", p.Hash, s.Slot, got)
+			if got := shardSlot(contentShardDomain, p.Hash, contentShardBits); got != slot {
+				t.Errorf("row %q placed in slot %d, want %d", p.Hash, slot, got)
 			}
+			rows++
 		}
+		if rows != header.Count {
+			t.Errorf("shard %s holds %d rows, its header says %d", e.Name(), rows, header.Count)
+		}
+		total += header.Count
+		listed[slot] = true
 	}
 	if total != m.Count {
 		t.Errorf("slot counts sum to %d, manifest says %d", total, m.Count)
 	}
+	if m.Slots != len(listed) {
+		t.Errorf("manifest slots = %d, files on disk = %d", m.Slots, len(listed))
+	}
 
 	for slot := 0; slot < 1<<contentShardBits; slot++ {
-		_, err := os.Stat(filepath.Join(ContentShardsDir(dir), contentShardFileName(slot)))
+		_, err := os.Stat(filepath.Join(ContentShardsDir(dir), shardFileName(contentShardBits, slot)))
 		if listed[slot] && err != nil {
 			t.Errorf("listed slot %d has no file", slot)
 		}
@@ -141,24 +172,12 @@ func TestWriteContentShardsRoundTrip(t *testing.T) {
 	}
 }
 
-// TestWriteContentShardsPrunesUnoccupied proves a slot whose last pointer row
-// left loses its file: the directory holds exactly one file per occupied slot
-// after a rewrite.
-// TestFoldContentRows pins the incremental derivation on literal rows: folding a
-// later set into an earlier one must land in exactly ContentRowsFrom order with
-// duplicates collapsed across the boundary. The "aa" row sits in both sets, the
-// case a boundary split creates when an update repeats its claim's content.
-
-// TestContentRowsFoldMatchesWholeDerivation decodes the same events as one set
-// and as two halves folded together: the fold must produce exactly the rows one
-// derivation over the union produces, including a duplicate pair split across
-// the halves -- the shape a range boundary creates in the daemon.
-
-// TestWriteContentShardsRowsMatchesEventsPath pins that the rows entry point and
-// the events entry point commit identical bytes for the same underlying data:
-// the daemon's incremental path must not drift from the cold derivation. The
-// event set keeps the whitelist, dedup, malformed-skip, and empty-value cases.
-
+// TestContentShardSetAddAcrossSplitsMatchesOneShot decodes the same events as
+// one set and as two halves folded together: the fold must produce exactly the
+// rows one derivation over the union produces, including a duplicate pair split
+// across the halves -- the shape a range boundary creates in the daemon. The
+// event set keeps the whitelist, dedup, malformed-skip, and empty-value cases,
+// and both paths must commit identical slot files and manifests.
 func TestContentShardSetAddAcrossSplitsMatchesOneShot(t *testing.T) {
 	hashA, hashB := fakeHash("aa"), fakeHash("bb")
 	// hashA's claim updates in a later range than its original: the duplicate
@@ -238,7 +257,7 @@ func TestContentShardSetGrownSlotRecommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The same slot gains a second row for the same hash: the commit must
-	// re-marshal that slot instead of reusing the previous entry.
+	// re-marshal that slot instead of keeping its recorded file.
 	set.Add(ContentRowsFrom([]chain.Event{
 		{Height: 6, Op: opUpdateClaim, Name: "delta", ClaimID: "c4", Value: jsonValue(`{"lbry_sd_hash": "` + hashA + `"}`)},
 	}))
@@ -255,11 +274,14 @@ func TestContentShardSetGrownSlotRecommits(t *testing.T) {
 	}
 }
 
+// TestWriteContentShardsPrunesUnoccupied proves a slot whose last pointer row
+// left loses its file: the directory holds exactly one file per occupied slot
+// after a rewrite.
 func TestWriteContentShardsPrunesUnoccupied(t *testing.T) {
 	keep := fakeHash("aa")
 	var drop string
 	for _, p := range []string{"bb", "cc", "dd", "ee", "ff"} {
-		if contentSlot(fakeHash(p), contentShardBits) != contentSlot(keep, contentShardBits) {
+		if shardSlot(contentShardDomain, fakeHash(p), contentShardBits) != shardSlot(contentShardDomain, keep, contentShardBits) {
 			drop = fakeHash(p)
 			break
 		}
@@ -276,8 +298,8 @@ func TestWriteContentShardsPrunesUnoccupied(t *testing.T) {
 	if _, err := WriteContentShards(dir, both, 10, 2, "tip-a"); err != nil {
 		t.Fatal(err)
 	}
-	dropSlot := contentSlot(drop, contentShardBits)
-	dropPath := filepath.Join(ContentShardsDir(dir), contentShardFileName(dropSlot))
+	dropSlot := shardSlot(contentShardDomain, drop, contentShardBits)
+	dropPath := filepath.Join(ContentShardsDir(dir), shardFileName(contentShardBits, dropSlot))
 	if _, err := os.Stat(dropPath); err != nil {
 		t.Fatalf("drop slot file missing before prune: %v", err)
 	}
@@ -314,10 +336,10 @@ func TestWriteContentShardsSkipUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	slotA := contentSlot(hashA, contentShardBits)
-	slotB := contentSlot(hashB, contentShardBits)
-	pathA := filepath.Join(ContentShardsDir(dir), contentShardFileName(slotA))
-	pathB := filepath.Join(ContentShardsDir(dir), contentShardFileName(slotB))
+	slotA := shardSlot(contentShardDomain, hashA, contentShardBits)
+	slotB := shardSlot(contentShardDomain, hashB, contentShardBits)
+	pathA := filepath.Join(ContentShardsDir(dir), shardFileName(contentShardBits, slotA))
+	pathB := filepath.Join(ContentShardsDir(dir), shardFileName(contentShardBits, slotB))
 
 	// Tamper with slot A, then rewrite identical coverage: the skip path trusts
 	// the recorded sha256, not the file's integrity, so the tamper survives and
@@ -382,8 +404,8 @@ func TestLookupContent(t *testing.T) {
 		t.Fatalf("LookupContent(hashA) = (%+v, %v), want the alpha pointer", got, err)
 	}
 
-	slot := contentSlot(hashA, contentShardBits)
-	path := filepath.Join(ContentShardsDir(dir), contentShardFileName(slot))
+	slot := shardSlot(contentShardDomain, hashA, contentShardBits)
+	path := filepath.Join(ContentShardsDir(dir), shardFileName(contentShardBits, slot))
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -403,7 +425,7 @@ func TestLookupContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var m ContentShardsManifest
+	var m ShardManifest
 	if err := json.Unmarshal(md, &m); err != nil {
 		t.Fatal(err)
 	}

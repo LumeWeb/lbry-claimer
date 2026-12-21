@@ -792,13 +792,13 @@ func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 // state. Callers sit at a durability boundary: after a range's rows have joined
 // the set and its checkpoint saved, or after a reconcile committed the seeded
 // coverage. Only the slots the set marks dirty are re-committed; the rest keep
-// the previous manifest's entries.
-func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.ContentShardsManifest, error) {
+// the files already on disk.
+func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.ShardManifest, error) {
 	m, err := r.contentShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write content shards: %w", err)
 	}
-	r.log.Info("content shards written", zap.Int("rows", m.Count), zap.Int("slots", len(m.Slots)), zap.Int64("height", m.Height))
+	r.log.Info("content shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
 

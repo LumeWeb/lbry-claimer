@@ -1366,13 +1366,6 @@ const (
 	contentRows        = 7
 )
 
-// TestRunWritesContentShards runs the daemon over the spends fixture and pins
-// that the sharded content view lands in the trie directory: bound to the last
-// checkpoint, every pointer the fixture's claim values declare reachable
-// through LookupContent, no file surviving for an unlisted slot, and a rebuild
-// when the shard manifest is deleted. The rebuild also proves seed() refills
-// raw values from each range's values.bin -- event rows do not carry them, so
-// without the refill the rebuilt shards would be empty.
 // TestRunContentShardsStepBoundaryEquivalence runs the same fixture at two range
 // depths -- a single range and several -- and compares the content shard bytes
 // each run commits. Folding a range's rows into the cached set must land on
@@ -1386,7 +1379,7 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 	}
 	defer func() { _ = lv.Close() }()
 
-	shardsAt := func(depth int64) (string, trie.ContentShardsManifest) {
+	shardsAt := func(depth int64) (string, *trie.ShardManifest) {
 		t.Helper()
 		cfg := fixtureConfig(t)
 		cfg.Source.Dir = spendsDir
@@ -1421,11 +1414,11 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read content shards manifest: %v", err)
 		}
-		var m trie.ContentShardsManifest
+		var m trie.ShardManifest
 		if err := json.Unmarshal(md, &m); err != nil {
 			t.Fatalf("decode content shards manifest: %v", err)
 		}
-		return cfg.Scan.DataDir, m
+		return cfg.Scan.DataDir, &m
 	}
 
 	singleDir, singleM := shardsAt(spendsTip - spendsFrom + 1) // one range: cold derivation
@@ -1471,6 +1464,14 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 	}
 }
 
+// TestRunWritesContentShards runs the daemon over the spends fixture and pins
+// that the sharded content view lands in the trie directory: bound to the last
+// checkpoint, every pointer the fixture's claim values declare reachable
+// through LookupContent, one shard file per occupied slot matching the
+// manifest's slot count, and a rebuild when the shard manifest is deleted. The
+// rebuild also proves seed() refills raw values from each range's values.bin --
+// event rows do not carry them, so without the refill the rebuilt shards would
+// be empty.
 func TestRunWritesContentShards(t *testing.T) {
 	cfg := fixtureConfig(t)
 	cfg.Source.Dir = spendsDir
@@ -1526,7 +1527,7 @@ func TestRunWritesContentShards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read content shards manifest: %v", err)
 	}
-	var m trie.ContentShardsManifest
+	var m trie.ShardManifest
 	if err := json.Unmarshal(md, &m); err != nil {
 		t.Fatalf("decode content shards manifest: %v", err)
 	}
@@ -1563,19 +1564,14 @@ func TestRunWritesContentShards(t *testing.T) {
 		t.Errorf("LookupContent(unknown hash) = (%+v, %v), want no pointers", got, err)
 	}
 
-	// Slot files exist exactly where the manifest lists them.
-	listed := make(map[int]bool, len(m.Slots))
-	for _, s := range m.Slots {
-		listed[s.Slot] = true
+	// One shard file per occupied slot: the slim manifest carries no per-slot
+	// list, so occupancy is read from the directory and must match the count.
+	entries, err := os.ReadDir(trie.ContentShardsDir(trieDir))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for slot := 0; slot < 1<<uint(m.Bits); slot++ {
-		_, err := os.Stat(filepath.Join(trie.ContentShardsDir(trieDir), fmt.Sprintf("%05d.jsonl", slot)))
-		if listed[slot] && err != nil {
-			t.Errorf("listed slot %d has no file", slot)
-		}
-		if !listed[slot] && err == nil {
-			t.Errorf("unlisted slot %d has a file", slot)
-		}
+	if len(entries) != m.Slots {
+		t.Errorf("content shard files = %d, manifest slots = %d", len(entries), m.Slots)
 	}
 
 	// Delete the manifest and restart: the daemon must rebuild the shards from
