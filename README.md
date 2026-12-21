@@ -227,6 +227,15 @@ starts empty until clients begin writing one.
 Winners are only as complete as the coverage below them: an archive that starts
 above genesis has a trie that starts at its floor, like its event log.
 
+## Reading the archive as a client
+
+The sections above describe what the producer writes. A client that holds a copy of
+the archive and wants one answer from it starts elsewhere: `docs/archive.md` covers
+the derived views a reader queries, the slot placement algorithm behind them, the
+name directory's chunk walk, and worked lookups in bash, Python, and ES6
+JavaScript. The runnable examples live in `docs/examples/` and were run against
+real fixture output before they were written down.
+
 ## What verification checks
 
 The daemon verifies every range as it writes it, and at startup it re-checks
