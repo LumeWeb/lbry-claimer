@@ -12,7 +12,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/lbryio/lbcd/claimtrie"
@@ -219,6 +218,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	if err := r.openTargets(ctx); err != nil {
+		return err
+	}
+	if err := r.reshipPending(ctx, ranges); err != nil {
 		return err
 	}
 	r.log.Info("daemon started",
@@ -1093,13 +1095,57 @@ func (r *Runner) shipRange(ctx context.Context, from, to int64, tipHash string) 
 		return nil
 	}
 	dir := scan.RangeDir(r.cfg.Store.Dir, from, to)
+	batch, err := r.buildBatch(dir, from, to, tipHash)
+	if err != nil {
+		return err
+	}
+	return r.shipBatch(ctx, batch)
+}
+
+// reshipPending ships every verified range a target's ledger has not recorded.
+// A ship failure is fatal to the run, so without this pass a destination would
+// keep a gap forever after a restart; the store stays the source of truth and
+// the ledger only records what arrived.
+func (r *Runner) reshipPending(ctx context.Context, ranges []scan.Range) error {
+	if len(r.targets) == 0 || len(ranges) == 0 {
+		return nil
+	}
+	for _, t := range r.targets {
+		ledger, err := r.ledgerFor(t.Name())
+		if err != nil {
+			return fmt.Errorf("open ledger %s: %w", t.Name(), err)
+		}
+		for _, rng := range ranges {
+			batch, err := r.buildBatch(rng.Dir, rng.From, rng.To, rng.Manifest.TipHash)
+			if err != nil {
+				return err
+			}
+			if ledger.Shipped(batch.Digest) {
+				continue
+			}
+			objects, err := t.Plan(batch)
+			if err != nil {
+				return fmt.Errorf("plan %s: %w", t.Name(), err)
+			}
+			if err := t.Ship(ctx, batch, objects, ledger); err != nil {
+				return fmt.Errorf("ship %s: %w", t.Name(), err)
+			}
+			r.log.Info("range reshipped", zap.String("target", t.Name()), zap.Int64("to", rng.To))
+		}
+	}
+	return nil
+}
+
+// buildBatch lists one range directory as logical artifacts, named relative to
+// a cleaned store dir so an uncleaned configuration cannot nest the mirror.
+func (r *Runner) buildBatch(dir string, from, to int64, tipHash string) (targets.Batch, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("read range directory: %w", err)
+		return targets.Batch{}, fmt.Errorf("read range directory: %w", err)
 	}
+	cleanStore := filepath.Clean(r.cfg.Store.Dir)
 	arts := make([]targets.Artifact, 0, len(entries))
 	var manifestDigest string
-	prefix := r.cfg.Store.Dir + string(os.PathSeparator)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -1107,20 +1153,24 @@ func (r *Runner) shipRange(ctx context.Context, from, to int64, tipHash string) 
 		path := filepath.Join(dir, e.Name())
 		digest, size, err := digestFile(path)
 		if err != nil {
-			return fmt.Errorf("digest %s: %w", e.Name(), err)
+			return targets.Batch{}, fmt.Errorf("digest %s: %w", e.Name(), err)
+		}
+		rel, err := filepath.Rel(cleanStore, path)
+		if err != nil {
+			return targets.Batch{}, fmt.Errorf("relative path %s: %w", e.Name(), err)
 		}
 		kind := rangeArtifactKind(e.Name())
 		if kind == targets.KindRangeManifest {
 			manifestDigest = digest
 		}
-		arts = append(arts, targets.Artifact{
-			Kind:    kind,
-			RelPath: strings.TrimPrefix(path, prefix),
-			Digest:  digest,
-			Size:    size,
-		})
+		arts = append(arts, targets.Artifact{Kind: kind, RelPath: rel, Digest: digest, Size: size})
 	}
-	batch := targets.Batch{Height: from, To: to, TipHash: tipHash, Digest: manifestDigest, Artifacts: arts}
+	return targets.Batch{Height: from, To: to, TipHash: tipHash, Digest: manifestDigest, Artifacts: arts}, nil
+}
+
+// shipBatch plans and ships one batch to every target, recording the digest on
+// success through each target's ledger.
+func (r *Runner) shipBatch(ctx context.Context, batch targets.Batch) error {
 	for _, t := range r.targets {
 		ledger, err := r.ledgerFor(t.Name())
 		if err != nil {
@@ -1133,7 +1183,7 @@ func (r *Runner) shipRange(ctx context.Context, from, to int64, tipHash string) 
 		if err := t.Ship(ctx, batch, objects, ledger); err != nil {
 			return fmt.Errorf("ship %s: %w", t.Name(), err)
 		}
-		r.log.Info("range shipped", zap.String("target", t.Name()), zap.Int64("to", to))
+		r.log.Info("range shipped", zap.String("target", t.Name()), zap.Int64("to", batch.To))
 	}
 	return nil
 }
