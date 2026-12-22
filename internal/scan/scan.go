@@ -358,7 +358,7 @@ func writeValues(path string, events []chain.Event) (int, string, error) {
 		if len(ev.Value) == 0 {
 			continue
 		}
-		if len(ev.Value) > math.MaxUint32 {
+		if uint64(len(ev.Value)) > math.MaxUint32 {
 			return 0, "", fmt.Errorf("value of %d bytes exceeds the u32 length prefix", len(ev.Value))
 		}
 		var prefix [4]byte
