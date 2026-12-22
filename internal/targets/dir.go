@@ -22,6 +22,9 @@ func NewDir(name, storeDir, destDir string) *DirTarget {
 // Name identifies the target in logs and its ledger directory.
 func (t *DirTarget) Name() string { return t.name }
 
+// Dest returns the mirror directory this target writes into.
+func (t *DirTarget) Dest() string { return t.destDir }
+
 // Interactive reports that a directory needs no terminal.
 func (t *DirTarget) Interactive() bool { return false }
 

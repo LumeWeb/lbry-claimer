@@ -63,11 +63,10 @@ type StateConfig struct {
 // driver's own options; a declared target missing what its driver needs fails
 // validation before any scan work.
 type TargetConfig struct {
-	Type     string `yaml:"type"`
-	Name     string `yaml:"name"`
-	Dir      string `yaml:"dir"`
-	URL      string `yaml:"url"`
-	TokenEnv string `yaml:"token_env"`
+	Type string `yaml:"type"`
+	Name string `yaml:"name"`
+	Dir  string `yaml:"dir"`
+	Addr string `yaml:"addr"`
 }
 
 // Default returns the configuration with every default stated.
@@ -131,8 +130,11 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("targets[%d]: dir required for type dir", i)
 			}
 		case "http":
-			if strings.TrimSpace(t.URL) == "" {
-				return fmt.Errorf("targets[%d]: url required for type http", i)
+			if strings.TrimSpace(t.Dir) == "" {
+				return fmt.Errorf("targets[%d]: dir required for type http", i)
+			}
+			if strings.TrimSpace(t.Addr) == "" {
+				return fmt.Errorf("targets[%d]: addr required for type http", i)
 			}
 		default:
 			return fmt.Errorf("targets[%d]: unsupported type %q", i, t.Type)
