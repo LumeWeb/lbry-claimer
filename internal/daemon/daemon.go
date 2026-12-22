@@ -85,6 +85,9 @@ type Runner struct {
 	// targets are the declared shipping destinations, built once at start and
 	// set up before the loop; each keeps its ledger outside the store.
 	targets []targets.Target
+	// ledgers caches one open ledger per target so a long run parses each
+	// shipped history once instead of once per range.
+	ledgers map[string]*targets.FileLedger
 }
 
 func New(cfg *config.Config, log *zap.Logger, src source.BlockSource) *Runner {
@@ -1066,6 +1069,7 @@ func (r *Runner) openTargets(ctx context.Context) error {
 		return err
 	}
 	r.targets = built
+	r.ledgers = make(map[string]*targets.FileLedger)
 	for _, t := range r.targets {
 		if err := t.Setup(ctx, targets.Stdio()); err != nil {
 			return fmt.Errorf("configure target %s: %w", t.Name(), err)
@@ -1118,7 +1122,7 @@ func (r *Runner) shipRange(ctx context.Context, from, to int64, tipHash string) 
 	}
 	batch := targets.Batch{Height: from, To: to, TipHash: tipHash, Digest: manifestDigest, Artifacts: arts}
 	for _, t := range r.targets {
-		ledger, err := targets.OpenLedger(filepath.Join(r.cfg.StateDir(), t.Name(), "shipped.jsonl"))
+		ledger, err := r.ledgerFor(t.Name())
 		if err != nil {
 			return fmt.Errorf("open ledger %s: %w", t.Name(), err)
 		}
@@ -1132,6 +1136,22 @@ func (r *Runner) shipRange(ctx context.Context, from, to int64, tipHash string) 
 		r.log.Info("range shipped", zap.String("target", t.Name()), zap.Int64("to", to))
 	}
 	return nil
+}
+
+// ledgerFor returns the cached ledger for one target, opening it on first use.
+func (r *Runner) ledgerFor(name string) (*targets.FileLedger, error) {
+	if l, ok := r.ledgers[name]; ok {
+		return l, nil
+	}
+	l, err := targets.OpenLedger(filepath.Join(r.cfg.StateDir(), name, "shipped.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	if r.ledgers == nil {
+		r.ledgers = make(map[string]*targets.FileLedger)
+	}
+	r.ledgers[name] = l
+	return l, nil
 }
 
 // rangeArtifactKind names the class of a file inside a range directory.
