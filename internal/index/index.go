@@ -72,24 +72,19 @@ func Build(dir string, events []chain.Event) (*Manifest, error) {
 		return nil, fmt.Errorf("index: create %s: %w", dir, err)
 	}
 
-	byName := filter(events, func(ev chain.Event) bool { return ev.Name != "" })
-	sort.SliceStable(byName, func(i, j int) bool { return lessByName(byName[i], byName[j]) })
+	nameIdx := sortedIndexes(events, func(ev chain.Event) bool { return ev.Name != "" }, lessByName)
+	claimIdx := sortedIndexes(events, func(ev chain.Event) bool { return ev.ClaimID != "" }, lessByClaimID)
+	txIdx := sortedIndexes(events, func(chain.Event) bool { return true }, lessByTx)
 
-	byClaim := filter(events, func(ev chain.Event) bool { return ev.ClaimID != "" })
-	sort.SliceStable(byClaim, func(i, j int) bool { return lessByClaimID(byClaim[i], byClaim[j]) })
-
-	byTx := append([]chain.Event(nil), events...)
-	sort.SliceStable(byTx, func(i, j int) bool { return lessByTx(byTx[i], byTx[j]) })
-
-	nameView, err := writeView(dir, "name", nameFile, nameDomain, byName)
+	nameView, err := writeView(dir, "name", nameFile, nameDomain, nameIdx, events)
 	if err != nil {
 		return nil, err
 	}
-	claimView, err := writeView(dir, "claim_id", claimIDFile, claimIDDomain, byClaim)
+	claimView, err := writeView(dir, "claim_id", claimIDFile, claimIDDomain, claimIdx, events)
 	if err != nil {
 		return nil, err
 	}
-	txView, err := writeView(dir, "tx", txFile, txDomain, byTx)
+	txView, err := writeView(dir, "tx", txFile, txDomain, txIdx, events)
 	if err != nil {
 		return nil, err
 	}
@@ -117,14 +112,18 @@ func Build(dir string, events []chain.Event) (*Manifest, error) {
 	return &manifest, nil
 }
 
-func filter(events []chain.Event, keep func(chain.Event) bool) []chain.Event {
-	out := make([]chain.Event, 0, len(events))
-	for _, ev := range events {
+// sortedIndexes returns the positions of the events keep accepts, ordered by
+// less. Sorting positions keeps one copy of the event log in memory instead of
+// a sorted copy per view.
+func sortedIndexes(events []chain.Event, keep func(chain.Event) bool, less func(a, b chain.Event) bool) []int {
+	idx := make([]int, 0, len(events))
+	for i, ev := range events {
 		if keep(ev) {
-			out = append(out, ev)
+			idx = append(idx, i)
 		}
 	}
-	return out
+	sort.SliceStable(idx, func(a, b int) bool { return less(events[idx[a]], events[idx[b]]) })
+	return idx
 }
 
 func lessByName(a, b chain.Event) bool {
@@ -157,10 +156,10 @@ func lessByTx(a, b chain.Event) bool {
 	return a.Height < b.Height
 }
 
-func writeView(dir, id, file, domain string, events []chain.Event) (View, error) {
+func writeView(dir, id, file, domain string, idx []int, events []chain.Event) (View, error) {
 	var buf bytes.Buffer
-	for _, ev := range events {
-		line, err := json.Marshal(ev)
+	for _, i := range idx {
+		line, err := json.Marshal(events[i])
 		if err != nil {
 			return View{}, fmt.Errorf("index: marshal event: %w", err)
 		}
@@ -174,7 +173,7 @@ func writeView(dir, id, file, domain string, events []chain.Event) (View, error)
 	h := sha256.New()
 	h.Write([]byte(domain))
 	h.Write(data)
-	return View{ID: id, File: file, Count: len(events), Root: hex.EncodeToString(h.Sum(nil))}, nil
+	return View{ID: id, File: file, Count: len(idx), Root: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
 func writeAtomic(path string, data []byte) error {
