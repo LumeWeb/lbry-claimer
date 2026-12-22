@@ -396,7 +396,9 @@ slot = int.from_bytes(
 ) & ((1 << BITS) - 1)
 ```
 
-3. A claim survives only if every word's rows carry it; the newest height wins.
+3. A word carries a claim when the claim's rows include the word as typed (the tag
+   form) or, when the word contains separators, every title run of it; a claim
+   survives the query only if it survives every word. The newest height wins.
 
 ```python
 sets = [{r["claim_id"] for r in rows} for rows in per_token]
@@ -433,8 +435,8 @@ $ python3 search_tokens.py /tmp/vt-data "géopolitique" "trump"
 ```
 
 One claim in this window carries both words, and the result is sorted newest
-first. A word that matches nothing exits with the names of the missing words
-instead of printing results.
+first. A word the index does not carry at all exits with its name; a word the
+index carries but that shares no claim with the others prints no rows.
 
 ## Limits a client should know
 
