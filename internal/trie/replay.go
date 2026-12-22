@@ -33,13 +33,27 @@ func Dir(out string) string { return filepath.Join(out, DirName) }
 // the merkle trie in memory; the node, temporal, and block repos are on disk.
 // lbcd's own config notes that the alternative uses more RAM, more time, and
 // 40 GB+ of disk, so RamTrie stays on.
-func Open(dataDir string) (*claimtrie.ClaimTrie, error) {
+// newClaimTrie is the seam tests replace to exercise unusable state without
+// crafting a corrupt repository on disk.
+var newClaimTrie = claimtrie.New
+
+// Open creates a claim trie backed by the given data directory. State left by
+// a hard-killed run can make lbcd panic while opening it; the recover below
+// turns that into an error so the daemon's rebuild path handles it like any
+// other unusable state instead of crashing the process.
+func Open(dataDir string) (ct *claimtrie.ClaimTrie, err error) {
 	param.SetNetwork(wire.MainNet)
 	cfg := config.DefaultConfig
 	cfg.Params = param.MainNet
 	cfg.RamTrie = true
 	cfg.DataDir = dataDir
-	return claimtrie.New(cfg)
+	defer func() {
+		if r := recover(); r != nil {
+			ct = nil
+			err = fmt.Errorf("open claim trie: %v", r)
+		}
+	}()
+	return newClaimTrie(cfg)
 }
 
 // undoEntry records one mutation of the unspent-output set so a failed range

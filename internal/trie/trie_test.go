@@ -16,7 +16,9 @@ import (
 	"testing"
 
 	"github.com/lbryio/lbcd/chaincfg/chainhash"
+	"github.com/lbryio/lbcd/claimtrie"
 	"github.com/lbryio/lbcd/claimtrie/change"
+	"github.com/lbryio/lbcd/claimtrie/config"
 	"github.com/lbryio/lbcd/claimtrie/node"
 	"github.com/lbryio/lbcd/txscript"
 	"github.com/lbryio/lbcd/wire"
@@ -1369,4 +1371,25 @@ func walkTree(t *testing.T, root string) map[string][]byte {
 		t.Fatalf("walk %s: %v", root, err)
 	}
 	return files
+}
+
+// TestOpenReportsUnusableStateAsError asserts a panic inside the trie
+// constructor surfaces as an error, which the daemon treats as unusable state
+// and rebuilds, rather than ending the process.
+func TestOpenReportsUnusableStateAsError(t *testing.T) {
+	orig := newClaimTrie
+	newClaimTrie = func(config.Config) (*claimtrie.ClaimTrie, error) {
+		panic("close of closed channel")
+	}
+	defer func() { newClaimTrie = orig }()
+	ct, err := Open(t.TempDir())
+	if err == nil {
+		t.Fatal("open succeeded, want an error")
+	}
+	if ct != nil {
+		t.Fatalf("trie returned with error: %v", ct)
+	}
+	if !strings.Contains(err.Error(), "close of closed channel") {
+		t.Fatalf("error = %v, want the panic message carried through", err)
+	}
 }

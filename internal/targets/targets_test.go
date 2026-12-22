@@ -107,6 +107,31 @@ func TestFileLedgerLeavesNoTempOnSuccess(t *testing.T) {
 	}
 }
 
+// TestFileLedgerRecordsAfterDirRemoval asserts a record survives its parent
+// directory being removed between load and append: O_CREATE alone cannot fix
+// that, and without the MkdirAll in Record every later append fails ENOENT.
+func TestFileLedgerRecordsAfterDirRemoval(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "shipped.jsonl")
+	l, err := OpenLedger(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Dir(path)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Record("deadbeef"); err != nil {
+		t.Fatalf("record after dir removal: %v", err)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "deadbeef") {
+		t.Fatalf("ledger content = %q", body)
+	}
+}
+
 func TestFileLedgerAppendsWithoutRewriting(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shipped.jsonl")
 	l, err := OpenLedger(path)

@@ -206,6 +206,15 @@ func (l *FileLedger) Record(digest string) error {
 	if err != nil {
 		return err
 	}
+	// O_CREATE cannot recreate a missing parent directory, so make it here: a
+	// state dir removed between load and append must not turn every later
+	// record into an ENOENT.
+	// O_CREATE cannot recreate a missing parent directory, so make it here: a
+	// state dir removed between load and append must not turn every later
+	// record into an ENOENT.
+	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return err

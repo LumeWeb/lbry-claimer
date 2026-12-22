@@ -194,3 +194,28 @@ func asTargetError(err error, out **TargetError) bool {
 	}
 	return false
 }
+
+// TestNewDirResolvesRelativeStoreDir asserts a relative store dir becomes an
+// absolute one at construction, so symlink bodies never resolve against the
+// mirror directory.
+func TestNewDirResolvesRelativeStoreDir(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+	target := NewDir("rel", "store", t.TempDir())
+	if !filepath.IsAbs(target.storeDir) {
+		t.Fatalf("store dir stayed relative: %s", target.storeDir)
+	}
+	want, err := filepath.Abs("store")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.storeDir != want {
+		t.Fatalf("store dir = %s, want %s", target.storeDir, want)
+	}
+}
