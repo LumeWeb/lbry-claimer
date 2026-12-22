@@ -1,10 +1,10 @@
 // Command lbry-claimer runs the scan daemon. It is the producer: it reads
 // blocks, writes ranges, and verifies what it wrote. With no subcommand it
-// starts the daemon; daemon is also the only subcommand. Shared flags may be
-// written before or after it.
+// starts the daemon. Shared flags may be written before or after a subcommand.
 //
 //	lbry-claimer [--config FILE]                 run the daemon (default)
 //	lbry-claimer daemon [--config FILE]         run the daemon
+//	lbry-claimer target-setup [NAME]            configure declared targets
 package main
 
 import (
@@ -20,6 +20,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/config"
 	"go.lumeweb.com/lbry-claimer/internal/daemon"
 	"go.lumeweb.com/lbry-claimer/internal/logging"
+	"go.lumeweb.com/lbry-claimer/internal/targets"
 	"go.uber.org/zap"
 )
 
@@ -158,6 +159,7 @@ func newApp(stdout, stderr io.Writer) *cli.Command {
 			"LBRY_CLAIMER_LOGGING__LEVEL=debug sets logging.level.",
 		Commands: []*cli.Command{
 			daemonCommand(),
+			targetSetupCommand(),
 		},
 	}
 }
@@ -186,6 +188,37 @@ func daemonCommand() *cli.Command {
 				}
 				log := lv.Logger.With(zap.String("component", "daemon"))
 				return daemon.New(cfg, log, src).Run(ctx)
+			})
+		},
+	}
+}
+
+// targetSetupCommand configures the declared shipping targets once. An optional
+// name limits it to one target. Drivers that need a terminal take it over here;
+// the daemon refuses to start with a target that cannot be configured.
+func targetSetupCommand() *cli.Command {
+	return &cli.Command{
+		Name:      "target-setup",
+		Usage:     "configure declared shipping targets once, interactively where needed",
+		ArgsUsage: "[NAME]",
+		Flags:     sharedFlags(),
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			return withSetup(ctx, cmd, func(ctx context.Context, cfg *config.Config, lv logging.Leveled) error {
+				ts, err := daemon.BuildTargets(cfg)
+				if err != nil {
+					return err
+				}
+				filter := cmd.Args().First()
+				for _, t := range ts {
+					if filter != "" && t.Name() != filter {
+						continue
+					}
+					if err := t.Setup(ctx, targets.Stdio()); err != nil {
+						return err
+					}
+					lv.Logger.Info("target configured", zap.String("target", t.Name()))
+				}
+				return nil
 			})
 		},
 	}
