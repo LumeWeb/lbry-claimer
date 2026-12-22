@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 // ArtifactKind names the class of a committed artifact.
@@ -138,6 +139,9 @@ type FileLedger struct {
 // that path lives; progress state stays outside the durable store. A missing
 // file reads as an empty ledger.
 func OpenLedger(path string) (*FileLedger, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
 	l := &FileLedger{path: path, digest: make(map[string]struct{})}
 	f, err := os.Open(path)
 	if err != nil {
@@ -217,4 +221,19 @@ func (l *FileLedger) Record(digest string) error {
 		return err
 	}
 	return os.Rename(tmp, l.path)
+}
+
+// Stdio returns a Terminal over the process streams. IsTTY reports whether
+// stdin is a character device, so an interactive driver can refuse to hang.
+func Stdio() Terminal { return stdioTerminal{} }
+
+type stdioTerminal struct{}
+
+func (stdioTerminal) Stdin() io.Reader  { return os.Stdin }
+func (stdioTerminal) Stdout() io.Writer { return os.Stdout }
+func (stdioTerminal) Stderr() io.Writer { return os.Stderr }
+
+func (stdioTerminal) IsTTY() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }

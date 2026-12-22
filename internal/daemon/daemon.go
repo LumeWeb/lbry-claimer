@@ -5,9 +5,14 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lbryio/lbcd/claimtrie"
@@ -18,6 +23,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/index"
 	"go.lumeweb.com/lbry-claimer/internal/scan"
 	"go.lumeweb.com/lbry-claimer/internal/source"
+	"go.lumeweb.com/lbry-claimer/internal/targets"
 	"go.lumeweb.com/lbry-claimer/internal/trie"
 	"go.uber.org/zap"
 )
@@ -76,6 +82,9 @@ type Runner struct {
 	// against; a nil cp means a cold start with no coverage to reconcile.
 	winners map[string]trie.Winner
 	cp      *trie.Checkpoint
+	// targets are the declared shipping destinations, built once at start and
+	// set up before the loop; each keeps its ledger outside the store.
+	targets []targets.Target
 }
 
 func New(cfg *config.Config, log *zap.Logger, src source.BlockSource) *Runner {
@@ -204,6 +213,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	if err := r.reconcileURIShards(ranges); err != nil {
+		return err
+	}
+	if err := r.openTargets(ctx); err != nil {
 		return err
 	}
 	r.log.Info("daemon started",
@@ -465,6 +477,12 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	r.uriShards.Add(trie.URIRowsFrom(res.Events))
 	if _, err := r.writeURIShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write uri shards: %w", errTrieCommit, err)
+	}
+	// Shipping reads only what is durable above. A target's ledger keeps its
+	// progress outside the store, and a failure here is fatal like the rest of
+	// the commit window: the range is committed either way.
+	if err := r.shipRange(ctx, from, to, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: ship range: %w", errTrieCommit, err)
 	}
 
 	*next = m.To + 1
@@ -1019,4 +1037,122 @@ func (r *Runner) writeURIShards(height int64, tipHash string) (*trie.ShardManife
 	}
 	r.log.Info("uri shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
+}
+
+// BuildTargets builds the declared shipping targets from config. A type the
+// config already rejected never reaches here; the default arm keeps that true.
+func BuildTargets(cfg *config.Config) ([]targets.Target, error) {
+	out := make([]targets.Target, 0, len(cfg.Targets))
+	for i, tc := range cfg.Targets {
+		name := tc.TargetName(i)
+		switch tc.Type {
+		case "dir":
+			out = append(out, targets.NewDir(name, cfg.Store.Dir, tc.Dir))
+		case "http":
+			out = append(out, targets.NewHTTP(name, cfg.Store.Dir, tc.Dir, tc.Addr))
+		default:
+			return nil, fmt.Errorf("targets[%d]: unsupported type %q", i, tc.Type)
+		}
+	}
+	return out, nil
+}
+
+// openTargets builds the declared targets, runs their setup before the loop
+// starts, and starts any server a target wraps. A target that cannot be
+// configured ends the run here rather than mid-scan.
+func (r *Runner) openTargets(ctx context.Context) error {
+	built, err := BuildTargets(r.cfg)
+	if err != nil {
+		return err
+	}
+	r.targets = built
+	for _, t := range r.targets {
+		if err := t.Setup(ctx, targets.Stdio()); err != nil {
+			return fmt.Errorf("configure target %s: %w", t.Name(), err)
+		}
+		if srv, ok := t.(interface{ Serve(context.Context) error }); ok {
+			name := t.Name()
+			go func() {
+				if err := srv.Serve(ctx); err != nil {
+					r.log.Error("target server stopped", zap.String("target", name), zap.Error(err))
+				}
+			}()
+		}
+	}
+	return nil
+}
+
+// shipRange ships one committed range to every declared target. It reads only
+// files past the commit window; each target's ledger lives outside the store.
+func (r *Runner) shipRange(ctx context.Context, from, to int64, tipHash string) error {
+	if len(r.targets) == 0 {
+		return nil
+	}
+	dir := scan.RangeDir(r.cfg.Store.Dir, from, to)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("read range directory: %w", err)
+	}
+	arts := make([]targets.Artifact, 0, len(entries))
+	var manifestDigest string
+	prefix := r.cfg.Store.Dir + string(os.PathSeparator)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		digest, size, err := digestFile(path)
+		if err != nil {
+			return fmt.Errorf("digest %s: %w", e.Name(), err)
+		}
+		kind := rangeArtifactKind(e.Name())
+		if kind == targets.KindRangeManifest {
+			manifestDigest = digest
+		}
+		arts = append(arts, targets.Artifact{
+			Kind:    kind,
+			RelPath: strings.TrimPrefix(path, prefix),
+			Digest:  digest,
+			Size:    size,
+		})
+	}
+	batch := targets.Batch{Height: from, To: to, TipHash: tipHash, Digest: manifestDigest, Artifacts: arts}
+	for _, t := range r.targets {
+		ledger, err := targets.OpenLedger(filepath.Join(r.cfg.StateDir(), t.Name(), "shipped.jsonl"))
+		if err != nil {
+			return fmt.Errorf("open ledger %s: %w", t.Name(), err)
+		}
+		objects, err := t.Plan(batch)
+		if err != nil {
+			return fmt.Errorf("plan %s: %w", t.Name(), err)
+		}
+		if err := t.Ship(ctx, batch, objects, ledger); err != nil {
+			return fmt.Errorf("ship %s: %w", t.Name(), err)
+		}
+		r.log.Info("range shipped", zap.String("target", t.Name()), zap.Int64("to", to))
+	}
+	return nil
+}
+
+// rangeArtifactKind names the class of a file inside a range directory.
+func rangeArtifactKind(name string) targets.ArtifactKind {
+	if name == "manifest.json" {
+		return targets.KindRangeManifest
+	}
+	return targets.KindRangeFile
+}
+
+// digestFile returns the sha256 hex digest and size of one file.
+func digestFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), size, nil
 }
