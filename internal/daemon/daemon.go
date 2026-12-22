@@ -90,7 +90,11 @@ type Runner struct {
 }
 
 func New(cfg *config.Config, log *zap.Logger, src source.BlockSource) *Runner {
-	return &Runner{cfg: cfg, log: log, src: src, scan: scan.New(src), winners: map[string]trie.Winner{}}
+	return &Runner{cfg: cfg, log: log, src: src, scan: func() *scan.Scanner {
+		sc := scan.New(src)
+		sc.FetchConcurrency = int(cfg.Scan.FetchConcurrency)
+		return sc
+	}(), winners: map[string]trie.Winner{}}
 }
 
 // Source builds the block source described by the config.

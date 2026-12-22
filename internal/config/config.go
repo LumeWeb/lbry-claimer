@@ -51,6 +51,9 @@ type ScanConfig struct {
 	Poll   int64 `yaml:"poll"`
 	Verify bool  `yaml:"verify"`
 	Floor  int64 `yaml:"floor"`
+	// FetchConcurrency bounds how many block fetches are in flight at once
+	// within one range. Extraction and the spend index stay ordered by height.
+	FetchConcurrency int64 `yaml:"fetch_concurrency"`
 }
 
 // StateConfig owns machine-local progress state, such as shipping ledgers. It is
@@ -80,11 +83,12 @@ func Default() *Config {
 		},
 		Store: StoreConfig{Dir: "data"},
 		Scan: ScanConfig{
-			Start:  -1,
-			Depth:  100,
-			Poll:   30,
-			Verify: true,
-			Floor:  -1,
+			Start:            -1,
+			Depth:            100,
+			Poll:             30,
+			Verify:           true,
+			Floor:            -1,
+			FetchConcurrency: 32,
 		},
 		Logging: logging.DefaultConfig(),
 	}
@@ -122,6 +126,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Scan.Poll < 1 {
 		return fmt.Errorf("scan.poll: got %d, want >= 1 second", c.Scan.Poll)
+	}
+	if c.Scan.FetchConcurrency < 1 {
+		return fmt.Errorf("scan.fetch_concurrency: got %d, want >= 1", c.Scan.FetchConcurrency)
 	}
 	for i, t := range c.Targets {
 		switch t.Type {

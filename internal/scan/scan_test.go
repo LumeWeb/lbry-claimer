@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/source"
@@ -251,5 +253,63 @@ func TestCommitmentIdentities(t *testing.T) {
 		if !strings.HasPrefix(d, "lbry-index/") {
 			t.Errorf("%s domain %q left the project namespace", name, d)
 		}
+	}
+}
+
+// reorderSource returns later heights first, so arrival order is the reverse
+// of height order, and records how many fetches were in flight at once.
+type reorderSource struct {
+	source.BlockSource
+	mu          sync.Mutex
+	inflight    int
+	maxInflight int
+}
+
+func (r *reorderSource) RawBlockAt(ctx context.Context, height int64) ([]byte, string, error) {
+	r.mu.Lock()
+	r.inflight++
+	if r.inflight > r.maxInflight {
+		r.maxInflight = r.inflight
+	}
+	r.mu.Unlock()
+	time.Sleep(time.Duration(145010-height) * 5 * time.Millisecond)
+	raw, hash, err := r.BlockSource.RawBlockAt(ctx, height)
+	r.mu.Lock()
+	r.inflight--
+	r.mu.Unlock()
+	return raw, hash, err
+}
+
+// TestScanAppliesInHeightOrder feeds fetches out of order and asserts the
+// applied result is still height-ordered: the link check and the spend index
+// see ascending heights even though the network returned them descending.
+func TestScanAppliesInHeightOrder(t *testing.T) {
+	fixture, err := source.NewFixture("../source/testdata/blocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &reorderSource{BlockSource: fixture}
+	sc := New(src)
+	sc.FetchConcurrency = 8
+	res, err := sc.Scan(context.Background(), 145000, 145010)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.maxInflight < 2 {
+		t.Fatalf("max in-flight fetches = %d, want > 1: the concurrency path never ran", src.maxInflight)
+	}
+	if src.maxInflight > 8 {
+		t.Fatalf("max in-flight fetches = %d, want <= 8: the window bound leaked", src.maxInflight)
+	}
+	for i, h := range res.Headers {
+		if h.Height != 145000+int64(i) {
+			t.Fatalf("header %d has height %d", i, h.Height)
+		}
+		if i > 0 && h.PrevHash != res.Headers[i-1].Hash {
+			t.Fatalf("header %d does not link to the previous header", i)
+		}
+	}
+	if len(res.Events) == 0 || res.Events[0].Height != 145002 {
+		t.Fatalf("first event height = %v, want 145002", res.Events[0].Height)
 	}
 }

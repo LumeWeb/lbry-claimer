@@ -54,6 +54,7 @@ Unknown keys are rejected.
 | `scan.start` | unset | height to begin from. Unset begins at genesis on a cold run and resumes above the last verified range on a warm one |
 | `scan.depth` | 100 | blocks in one range directory |
 | `scan.poll` | 30 | seconds between ranges |
+| `scan.fetch_concurrency` | 32 | block fetches in flight within one range |
 | `store.dir` | `data` | where the ranges, index and trie live; the single source of truth |
 | `state.dir` | `$XDG_STATE_HOME/lbry-claimer`, else `~/.local/state/lbry-claimer` | machine-local progress such as target ledgers; never inside the store |
 | `targets` | none | shipping destinations, one entry each; see Shipping targets |
