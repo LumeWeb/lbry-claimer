@@ -645,13 +645,12 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 	}
 	var lastHash string
 	for _, rng := range ranges {
-		res, err := sc.Scan(ctx, rng.From, rng.To)
-		if err != nil {
+		if _, err := sc.Scan(ctx, rng.From, rng.To); err != nil {
 			return fmt.Errorf("rebuild claimtrie %d-%d: %w", rng.From, rng.To, err)
 		}
-		if n := len(res.Headers); n > 0 {
-			lastHash = res.Headers[n-1].Hash
-		}
+		// The range manifest already carries the tip hash; reading it off the
+		// scan result would retain every header the rebuild discards.
+		lastHash = rng.Manifest.TipHash
 	}
 	newCp := trie.Checkpoint{
 		Height:     last,
