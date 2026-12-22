@@ -19,6 +19,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/claim"
 	"go.lumeweb.com/lbry-claimer/internal/source"
+	lbrychain "go.lumeweb.com/liblbry/chain"
 )
 
 const (
@@ -63,9 +64,9 @@ type HeaderRecord struct {
 
 // RawHeader returns the serialized header, checked for length.
 func (h HeaderRecord) RawHeader() ([]byte, error) {
-	if len(h.Raw) != chain.HeaderSize {
+	if len(h.Raw) != lbrychain.HeaderSize {
 		return nil, fmt.Errorf("height %d: header is %d bytes, want %d",
-			h.Height, len(h.Raw), chain.HeaderSize)
+			h.Height, len(h.Raw), lbrychain.HeaderSize)
 	}
 	return h.Raw, nil
 }
@@ -285,7 +286,7 @@ func Write(dir string, r *Result) (*Manifest, error) {
 func writeHeaders(path string, headers []HeaderRecord) (string, error) {
 	h := sha256.New()
 	h.Write([]byte(headerDomain))
-	buf := make([]byte, 0, len(headers)*chain.HeaderSize)
+	buf := make([]byte, 0, len(headers)*lbrychain.HeaderSize)
 	for _, rec := range headers {
 		raw, err := rec.RawHeader()
 		if err != nil {

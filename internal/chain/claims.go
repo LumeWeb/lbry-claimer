@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	lbrychain "go.lumeweb.com/liblbry/chain"
 
 	"github.com/lbryio/lbcd/chaincfg/chainhash"
 	"github.com/lbryio/lbcd/txscript"
@@ -50,7 +51,7 @@ type BlockInfo struct {
 	ClaimTrieRoot string
 	Timestamp     int64
 	Bits          uint32
-	Header        [HeaderSize]byte
+	Header        [lbrychain.HeaderSize]byte
 	TxCount       int
 	Malformed     int
 	Events        []Event
@@ -70,7 +71,7 @@ func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, []*w
 		return nil, nil, fmt.Errorf("deserialize block: %w", err)
 	}
 
-	if err := VerifyPoW(&block.Header); err != nil {
+	if err := lbrychain.VerifyPoW(lbrychain.LBRYParams(), &block.Header); err != nil {
 		return nil, nil, fmt.Errorf("proof of work at %d: %w", height, err)
 	}
 
@@ -80,7 +81,7 @@ func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, []*w
 	}
 
 	txids := txIDs(block.Transactions)
-	if root := MerkleRootFromIDs(txids); root != block.Header.MerkleRoot {
+	if root := lbrychain.MerkleRootFromIDs(txids); root != block.Header.MerkleRoot {
 		return nil, nil, fmt.Errorf("merkle root mismatch at %d: computed %s header %s",
 			height, root.String(), block.Header.MerkleRoot.String())
 	}
@@ -89,7 +90,7 @@ func ExtractBlock(height int64, raw []byte, expectHash string) (*BlockInfo, []*w
 	if err := block.Header.Serialize(&hdr); err != nil {
 		return nil, nil, fmt.Errorf("serialize header: %w", err)
 	}
-	if hdr.Len() != HeaderSize {
+	if hdr.Len() != lbrychain.HeaderSize {
 		return nil, nil, fmt.Errorf("unexpected header length %d", hdr.Len())
 	}
 
@@ -226,33 +227,6 @@ func txIDs(txs []*wire.MsgTx) []chainhash.Hash {
 // MerkleRoot computes the Bitcoin-style transaction merkle root over txids.
 // The root is in internal byte order, like chainhash.Hash.String() displays
 // reversed.
-func MerkleRoot(txs []*wire.MsgTx) chainhash.Hash {
-	return MerkleRootFromIDs(txIDs(txs))
-}
-
-// MerkleRootFromIDs folds a list of txids down to one root. An odd level
-// duplicates its last element, as Bitcoin does. The input is not modified.
-func MerkleRootFromIDs(level []chainhash.Hash) chainhash.Hash {
-	if len(level) == 0 {
-		return chainhash.Hash{}
-	}
-	for len(level) > 1 {
-		next := make([]chainhash.Hash, 0, (len(level)+1)/2)
-		for i := 0; i < len(level); i += 2 {
-			other := i + 1
-			if other == len(level) {
-				other = i
-			}
-			var pair [64]byte
-			copy(pair[:32], level[i][:])
-			copy(pair[32:], level[other][:])
-			next = append(next, chainhash.DoubleHashH(pair[:]))
-		}
-		level = next
-	}
-	return level[0]
-}
-
 func hashHex(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
