@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -52,8 +53,17 @@ func (t *HTTPTarget) Setup(ctx context.Context, term Terminal) error {
 	return nil
 }
 
-// Plan mirrors every committed artifact under its store-relative path.
-func (t *HTTPTarget) Plan(batch Batch) ([]Object, error) { return t.inner.Plan(batch) }
+// Plan links every artifact into the store instead of copying it, so the
+// mirror costs no bytes beyond the links. The server is read-only and shipping
+// only creates links, so nothing ever writes through one; a link dangles only
+// if the store itself loses the file.
+func (t *HTTPTarget) Plan(batch Batch) ([]Object, error) {
+	out := make([]Object, 0, len(batch.Artifacts))
+	for _, art := range batch.Artifacts {
+		out = append(out, Object{Name: art.RelPath, Body: Symlink(filepath.Join(t.inner.storeDir, art.RelPath))})
+	}
+	return out, nil
+}
 
 // Ship writes the mirror and records the digest on success.
 func (t *HTTPTarget) Ship(ctx context.Context, batch Batch, objects []Object, ledger Ledger) error {
