@@ -16,6 +16,15 @@ type DirTarget struct {
 
 // NewDir builds a directory target shipping from storeDir into destDir.
 func NewDir(name, storeDir, destDir string) *DirTarget {
+	// The store path is resolved once here: a relative store.dir would make
+	// symlink bodies resolve against the mirror directory instead of the
+	// working directory, dangling every link.
+
+	if storeDir != "" {
+		if abs, err := filepath.Abs(storeDir); err == nil {
+			storeDir = abs
+		}
+	}
 	return &DirTarget{name: name, storeDir: storeDir, destDir: destDir}
 }
 
