@@ -36,25 +36,37 @@ The name directory's manifest is `name-shards-manifest.json` beside `name-shards
 
 ## How a slot is chosen
 
-A reader never scans every slot. The view's placement domain and the key hash
-together to one slot, and the same input always lands in the same slot:
+Two lines of production code decide it (`internal/trie/shardstore.go`):
 
-    slot = big_endian_uint16(sha256(domain + key)) & ((1 << bits) - 1)
+```go
+func shardSlot(domain, key string, bits int) int {
+	h := sha256.Sum256([]byte(domain + key))
+	return int(binary.BigEndian.Uint16(h[:]) & uint16(1<<uint(bits)-1))
+}
 
-The slot file name zero-pads the slot to the width of the largest index for that
-bit count, then appends `.jsonl`. The width follows the bit count, never a hardcoded
-number: 12 bits give 4096 slots and four digits, 14 bits give 16384 slots and five
-digits, 16 bits give 65536 slots and five digits. The manifest's `bits` and the file
-names therefore always agree.
+func slotWidth(bits int) int { return len(strconv.Itoa(1 << bits)) }
+```
 
-A slot file describes itself. Line one is a JSON header carrying the row count and
-the SHA-256 of everything after it; the rows follow as JSON lines. The checksum
-covers the body bytes exactly, so a reader verifies a slot from the file alone and
-never trusts rows whose body does not hash to its header.
+The first two bytes of SHA-256 over the view's domain and the key, masked to the
+bit count. Same input, same slot, every time; a reader never scans the others.
+The width comes from `slotWidth`, not a per-view constant, so file names and the
+manifest's `bits` cannot disagree: 12 bits name four-digit files, 14 and 16 name
+five-digit ones.
+
+A slot file describes itself. Line one is a header; the rows follow as JSON lines:
+
+```json
+{"count":1,"sha256":"4223e8533fb79de13ef93c5a69edc0288bd5dd1fcf8afd62ca0ebfe0905d4a8c"}
+{"kind":"sdhash","hash":"355c1edf87e468575735b6691b832d8a6a18e2eb0c8437c684ad8ed8437c336209221402524b2a8e728c0f80d02a5393","name":"dpvanjq5rf4-odysee","claim_id":"54100d9ecf7eb52667115b08625f61e83503180b"}
+```
+
+The checksum covers the body bytes after that first newline, exactly as the writer
+hashed them, so a reader verifies a slot from the file alone and never trusts rows
+whose body does not hash to its header.
 
 The manifest beside the slots binds the view to checkpoint state: `format`,
-`height`, `trie_height`, `tip_hash`, plus `bits`, `count`, and `slots`. A reader
-treat a manifest whose format or layout disagrees with the writer's as unreadable.
+`height`, `trie_height`, `tip_hash`, plus `bits`, `count`, and `slots`. A manifest
+whose format or layout disagrees with the writer's is unreadable.
 
 ## What a client can ask, and where the answer lives
 
