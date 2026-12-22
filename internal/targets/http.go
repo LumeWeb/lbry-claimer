@@ -3,9 +3,11 @@ package targets
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // HTTPTarget is a directory mirror exposed read-only over HTTP. The file driver
@@ -15,8 +17,12 @@ import (
 type HTTPTarget struct {
 	inner *DirTarget
 	addr  string
+	ln    net.Listener
 	srv   *http.Server
 }
+
+// shutdownTimeout bounds how long Serve waits for open connections to drain.
+const shutdownTimeout = 5 * time.Second
 
 // NewHTTP builds a directory mirror at destDir exposed over HTTP on addr.
 func NewHTTP(name, storeDir, destDir, addr string) *HTTPTarget {
@@ -29,12 +35,21 @@ func (t *HTTPTarget) Name() string { return t.inner.Name() }
 // Interactive reports that neither mirror nor server needs a terminal.
 func (t *HTTPTarget) Interactive() bool { return false }
 
-// Setup creates the mirror and validates the listen address.
+// Setup creates the mirror and binds the listen address, so an address already
+// in use fails configuration before any scan work starts.
 func (t *HTTPTarget) Setup(ctx context.Context, term Terminal) error {
 	if strings.TrimSpace(t.addr) == "" {
 		return errUnconfigured(t.Name())
 	}
-	return t.inner.Setup(ctx, term)
+	if err := t.inner.Setup(ctx, term); err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", t.addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", t.addr, err)
+	}
+	t.ln = ln
+	return nil
 }
 
 // Plan mirrors every committed artifact under its store-relative path.
@@ -53,16 +68,15 @@ func (t *HTTPTarget) Handler() http.Handler {
 // Serve listens on addr and serves the mirror until ctx is cancelled. It returns
 // when the server stops, including on cancellation.
 func (t *HTTPTarget) Serve(ctx context.Context) error {
-	ln, err := net.Listen("tcp", t.addr)
-	if err != nil {
-		return err
+	if t.ln == nil {
+		return errors.New("serve before setup")
 	}
 	t.srv = &http.Server{Handler: t.Handler()}
 	errCh := make(chan error, 1)
-	go func() { errCh <- t.srv.Serve(ln) }()
+	go func() { errCh <- t.srv.Serve(t.ln) }()
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithCancel(context.Background())
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		_ = t.srv.Shutdown(shutdownCtx)
 		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -77,10 +91,14 @@ func (t *HTTPTarget) Serve(ctx context.Context) error {
 	}
 }
 
-// Close shuts the server down if one is running.
+// Close shuts the server down if one is running, and releases the listener
+// Setup bound when no server was started.
 func (t *HTTPTarget) Close() error {
-	if t.srv == nil {
-		return nil
+	if t.srv != nil {
+		return t.srv.Close()
 	}
-	return t.srv.Close()
+	if t.ln != nil {
+		return t.ln.Close()
+	}
+	return nil
 }

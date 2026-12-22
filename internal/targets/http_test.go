@@ -3,6 +3,7 @@ package targets
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -117,5 +118,17 @@ func TestHTTPSetupRefusesEmptyAddr(t *testing.T) {
 	target := NewHTTP("http-0", t.TempDir(), t.TempDir(), "")
 	if err := target.Setup(context.Background(), nil); err == nil {
 		t.Fatal("expected unconfigured error")
+	}
+}
+
+func TestHTTPSetupRefusesAddrInUse(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:18098")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	target := NewHTTP("http-0", t.TempDir(), t.TempDir(), ln.Addr().String())
+	if err := target.Setup(context.Background(), nil); err == nil {
+		t.Fatal("expected listen error")
 	}
 }
