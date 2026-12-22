@@ -196,9 +196,9 @@ verified rows=1
 The runnable copies of every example below live in `docs/examples/`:
 `lookup_content.sh`, `lookup_content.py`, `lookup_content.mjs`, `lookup_token.sh`,
 `lookup_entity.sh`, `lookup_channel.sh`, `lookup_uri.sh`,
-`lookup_name_prefix.sh`, and `lookup_name_prefix.py`. The bash ones need
-`sha256sum` and `jq`; the Python ones need nothing beyond the standard library;
-the JavaScript one needs Node with `node:crypto` and `node:fs`.
+`lookup_name_prefix.sh`, `lookup_name_prefix.py`, and `search_tokens.py`. The bash
+ones need `sha256sum` and `jq`; the Python ones need nothing beyond the standard
+library; the JavaScript one needs Node with `node:crypto` and `node:fs`.
 
 ## The other situations, in bash
 
@@ -299,6 +299,73 @@ no rows carry this uri; try another textual form of the locator
 That empty read is the verified behavior on data where no claim carries a source
 url yet. A client holding a variant re-encodes the locator and tries that form;
 resolution of schemes and content identifiers stays the client's job.
+
+## Search and autocomplete as a client
+
+Two shapes of query exist in this archive: type-ahead over names, and word search
+over tokens. Neither scans the event log, and neither downloads an index sized by
+the slot count.
+
+### Autocomplete over names
+
+1. Fetch `trie/name-shards-manifest.json` once per session and keep the chunk count
+   and the lowercased boundaries in memory.
+2. Lowercase and trim what the user typed.
+3. Binary-search the boundaries for the last one at or below the query; that opens
+   the walk. Continue while each later boundary still carries the prefix.
+4. Verify each fetched chunk against its own header before trusting its rows, then
+   keep rows whose lowercased name carries the prefix. Suggestions come back in the
+   directory's stored order: one lowercase run per name, casing preserved.
+5. Refining the query only narrows the walk, so chunks already fetched for a
+   shorter prefix can be reused for the longer one.
+
+The cost is one manifest plus the walked chunks. No hash placement is involved;
+the directory's whole design exists to make this walk cheap.
+
+### Word search over tokens
+
+1. Split the query into words and lowercase and trim each, matching how tokens are
+   indexed.
+2. Resolve each word to its slot with the placement formula, fetch it, and verify
+   the body against the header.
+3. A claim survives only if every word's rows carry it. Keep the newest height per
+   claim and sort by height, newest first.
+4. Resolve display fields for each hit with an entity or winner lookup if you need
+   more than name and claim id.
+
+One slot per word is the whole fetch cost. A single word lists its rows newest
+first rather than ranked; relevance ordering is the client's job.
+
+### What word search does not give you
+
+- Each token keeps only its newest entries, so a very common word can drop older
+  claims from a result before any intersection happens.
+- Tokens mix title words and whole tags with no position or phrase information. A
+  two-word query matches documents carrying both anywhere, in any order.
+- A word that matches nothing reads as no rows for that slot, which empties the
+  intersection; report it as no results rather than an error.
+
+The runnable example implements the four steps above:
+
+```
+$ python3 search_tokens.py /tmp/vt-data "géopolitique" "trump"
+{"claim_id": "0497a127bec42c41bff4965c05919ad21e6f89d7", "height": 2249726, "name": "20261221-ALEX-JONES-TWO-720p"}
+{"claim_id": "56531364ab66f5757030f9f904763812cc7c4e3d", "height": 2249723, "name": "Entretien-exclusif-et-passionnant-avec-François-Asselineau"}
+{"claim_id": "e063dd7c945e09a5b0c3c34eff847787fefa6be9", "height": 2249681, "name": "🌐-El-cerco-reventado-en-Ormuz--Irán-rompe-el-bloqueo-naval-de-Washington-y-pone-a-Trump-entre-la-espada-y-la-pared"}
+{"claim_id": "5ffc86ec1c290b673ccd8da1dc68d1b0eb70184d", "height": 2249673, "name": "Vijay-Prashad--Trump-ne-peut-pas-envahir-l’Iran--Pakistan,-Irak-et-talibans-ont-fermé-la-porte"}
+{"claim_id": "73ad45e2c8c0bf426582fb9abda4437f14226b15", "height": 2249635, "name": "Why-President-Trump-Must-Wait-Until-January-3-to-Move-on-Democrats-Election-Fraud"}
+{"claim_id": "f1277f519057ab64cf5ccaeb25824d02d26f6075", "height": 2249599, "name": "trump-não-deve-reconhecer-lula-como"}
+{"claim_id": "6e2ed5a1dcddb1f798f317759d9691b490f03ddb", "height": 2249537, "name": "16-9_261221_SM_Peskow-Dmitrijew_AP"}
+{"claim_id": "cf72ad2812cefb7051a5057a1d6d471ef5f39c04", "height": 2249534, "name": "Kfj7"}
+{"claim_id": "626b6568c00f5aa2ea4bae62366baed5d8641c39", "height": 2249483, "name": "HAUNTED-BY-EPSTEIN--Trump-humiliated--His-veto-vetoed--The-King-v-Burnham--Israel-right-riots"}
+{"claim_id": "86258a063bbb7d050dcb1e414efd60a9d21e82f8", "height": 2249483, "name": "20261220DI-720--DIVERS--Géopolitique-Profonde---Macron-humilie-Moscou-et-déclenche-une-grave-crise-diplomatique"}
+{"claim_id": "c847b456c8f25326756d9653033459696c349261", "height": 2249480, "name": "INTERVIEW-When-Donald-Trump-refuses-to-release-the-files-thats-pretty-much-the-end-of-him"}
+{"claim_id": "d2e9702b32a9d6b9c2ca6bd30212e61c4ba6a9f2", "height": 2249480, "name": "20261220DI-720--DIVERS--Géopolitique-Profonde---Trump-cède-à-l'État-Profond-et-enterre-les-dossiers-Epstein"}
+{"claim_id": "d33751d745c3aacca9a39fbe63f864624392304c", "height": 2249465, "name": "20261219SA-720--DIVERS--Géopolitique-Profonde---Exclusif,-Grimault-dénonce-les-mensonges-des-Illuminati-et-des-Francs-Maçons"}
+```
+
+Thirteen claims carry both words in this window, newest first. A word that matches
+nothing exits with the names of the missing words instead of printing results.
 
 ## Limits a client should know
 
