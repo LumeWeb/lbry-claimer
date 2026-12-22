@@ -31,7 +31,7 @@ func fixtureConfig(t *testing.T) *config.Config {
 	cfg.Scan.Start = 145000
 	cfg.Scan.Depth = 4
 	cfg.Scan.Poll = 1
-	cfg.Scan.DataDir = t.TempDir()
+	cfg.Store.Dir = t.TempDir()
 	cfg.Scan.Verify = true
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
 	return cfg
@@ -81,8 +81,8 @@ func TestRunWritesVerifiedRanges(t *testing.T) {
 
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+		if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+			highestVerified(t, cfg.Store.Dir) >= 145010 {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -115,7 +115,7 @@ func TestRunResumesFromLastRange(t *testing.T) {
 	// and produced a directory VerifiedRanges skips, so this test never resumed
 	// from anything: it silently fell through to the cold-start path and scanned
 	// only the tail of the fixture.
-	dir := scan.RangeDir(cfg.Scan.DataDir, 145000, 145003)
+	dir := scan.RangeDir(cfg.Store.Dir, 145000, 145003)
 	if _, err := scan.Write(dir, res); err != nil {
 		t.Fatal(err)
 	}
@@ -141,8 +141,8 @@ func TestRunResumesFromLastRange(t *testing.T) {
 
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+		if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+			highestVerified(t, cfg.Store.Dir) >= 145010 {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -174,7 +174,7 @@ func TestRunRebuildsTrieOnCheckpointHashMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := scan.RangeDir(cfg.Scan.DataDir, 145000, 145003)
+	dir := scan.RangeDir(cfg.Store.Dir, 145000, 145003)
 	if _, err := scan.Write(dir, res); err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestRunRebuildsTrieOnCheckpointHashMismatch(t *testing.T) {
 		TrieHeight: 4,
 		Hash:       "0000000000000000000000000000000000000000000000000000000000000000",
 	}
-	if err := trie.SaveCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)), fake); err != nil {
+	if err := trie.SaveCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Store.Dir)), fake); err != nil {
 		t.Fatal(err)
 	}
 
@@ -202,8 +202,8 @@ func TestRunRebuildsTrieOnCheckpointHashMismatch(t *testing.T) {
 	want := scan.RangeDirName(145008, 145010)
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+		if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+			highestVerified(t, cfg.Store.Dir) >= 145010 {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -219,12 +219,12 @@ func TestRunRebuildsTrieOnCheckpointHashMismatch(t *testing.T) {
 		}
 	}
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lastRange := ranges[len(ranges)-1]
-	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)))
+	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Store.Dir)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestRunRebuildsTrieWhenBehindCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := scan.RangeDir(cfg.Scan.DataDir, 145000, 145003)
+	dir := scan.RangeDir(cfg.Store.Dir, 145000, 145003)
 	if _, err := scan.Write(dir, res); err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestRunRebuildsTrieWhenBehindCheckpoint(t *testing.T) {
 		TrieHeight: 9,
 		Hash:       res.TipHash(),
 	}
-	if err := trie.SaveCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)), fake); err != nil {
+	if err := trie.SaveCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Store.Dir)), fake); err != nil {
 		t.Fatal(err)
 	}
 
@@ -285,8 +285,8 @@ func TestRunRebuildsTrieWhenBehindCheckpoint(t *testing.T) {
 	want := scan.RangeDirName(145008, 145010)
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+		if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+			highestVerified(t, cfg.Store.Dir) >= 145010 {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -302,12 +302,12 @@ func TestRunRebuildsTrieWhenBehindCheckpoint(t *testing.T) {
 		}
 	}
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lastRange := ranges[len(ranges)-1]
-	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)))
+	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Store.Dir)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,8 +345,8 @@ func TestRunDropsOrphanTrieWithoutRanges(t *testing.T) {
 		want := scan.RangeDirName(145008, 145010)
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= 145010 {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -369,7 +369,7 @@ func TestRunDropsOrphanTrieWithoutRanges(t *testing.T) {
 
 	// Remove every range directory; the trie state survives with no ranges to
 	// tie it to.
-	entries, err := os.ReadDir(cfg.Scan.DataDir)
+	entries, err := os.ReadDir(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +377,7 @@ func TestRunDropsOrphanTrieWithoutRanges(t *testing.T) {
 		if e.Name() == trie.DirName {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(cfg.Scan.DataDir, e.Name())); err != nil {
+		if err := os.RemoveAll(filepath.Join(cfg.Store.Dir, e.Name())); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -390,7 +390,7 @@ func TestRunDropsOrphanTrieWithoutRanges(t *testing.T) {
 	}
 	runToTip(New(cfg, lv.Logger, src2))
 
-	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Scan.DataDir)))
+	cp, err := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(cfg.Store.Dir)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +420,7 @@ func TestRunExportsIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := scan.Write(scan.RangeDir(cfg.Scan.DataDir, 145000, 145003), res); err != nil {
+	if _, err := scan.Write(scan.RangeDir(cfg.Store.Dir, 145000, 145003), res); err != nil {
 		t.Fatal(err)
 	}
 
@@ -438,8 +438,8 @@ func TestRunExportsIndex(t *testing.T) {
 	want := scan.RangeDirName(145004, 145007)
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.DataDir) >= 145010 {
+		if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+			highestVerified(t, cfg.Store.Dir) >= 145010 {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -457,7 +457,7 @@ func TestRunExportsIndex(t *testing.T) {
 
 	// The index directory must not disturb range discovery: its name does not
 	// parse as a range, so VerifiedRanges skips it.
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatalf("verified ranges: %v", err)
 	}
@@ -487,7 +487,7 @@ func TestRunExportsIndex(t *testing.T) {
 		t.Fatal("fixture ranges produced no events")
 	}
 
-	raw, err := os.ReadFile(index.ManifestPath(index.Dir(cfg.Scan.DataDir)))
+	raw, err := os.ReadFile(index.ManifestPath(index.Dir(cfg.Store.Dir)))
 	if err != nil {
 		t.Fatalf("read index manifest: %v", err)
 	}
@@ -505,7 +505,7 @@ func TestRunExportsIndex(t *testing.T) {
 		t.Errorf("index coverage = [%d, %d], want [%d, %d]", m.From, m.To, wantFrom, wantTo)
 	}
 	for _, v := range m.Views {
-		data, err := os.ReadFile(filepath.Join(index.Dir(cfg.Scan.DataDir), v.File))
+		data, err := os.ReadFile(filepath.Join(index.Dir(cfg.Store.Dir), v.File))
 		if err != nil {
 			t.Fatalf("read view %s: %v", v.ID, err)
 		}
@@ -577,7 +577,7 @@ func TestRunRefusesMidHistoryStart(t *testing.T) {
 	cfg.Source.Type = "mempool"
 	cfg.Source.BaseURL = "http://127.0.0.1:1"
 	cfg.Scan.Start = 145000
-	cfg.Scan.DataDir = t.TempDir()
+	cfg.Store.Dir = t.TempDir()
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
 
 	lv, err := logging.New(cfg.Logging)
@@ -615,7 +615,7 @@ func TestRunRefusesBrokenChain(t *testing.T) {
 	cfg := config.Default()
 	cfg.Source.Type = "fixture"
 	cfg.Source.Dir = "../source/testdata/blocks"
-	cfg.Scan.DataDir = t.TempDir()
+	cfg.Store.Dir = t.TempDir()
 	cfg.Scan.Poll = 1
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
 
@@ -640,11 +640,11 @@ func TestRunRefusesBrokenChain(t *testing.T) {
 			t.Fatal(err)
 		}
 		name := fmt.Sprintf("%08d-%08d", r[0], r[1])
-		if _, err := scan.Write(filepath.Join(cfg.Scan.DataDir, name), res); err != nil {
+		if _, err := scan.Write(filepath.Join(cfg.Store.Dir, name), res); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.RemoveAll(filepath.Join(cfg.Scan.DataDir, "00145004-00145007")); err != nil {
+	if err := os.RemoveAll(filepath.Join(cfg.Store.Dir, "00145004-00145007")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -667,7 +667,7 @@ func TestRunRefusesChainBelowFloor(t *testing.T) {
 	cfg := config.Default()
 	cfg.Source.Type = "fixture"
 	cfg.Source.Dir = "../source/testdata/blocks"
-	cfg.Scan.DataDir = t.TempDir()
+	cfg.Store.Dir = t.TempDir()
 	cfg.Scan.Poll = 1
 	cfg.Scan.Floor = 145000
 	cfg.Logging = logging.Config{Level: "error", Format: "json", Output: "stdout"}
@@ -690,11 +690,11 @@ func TestRunRefusesChainBelowFloor(t *testing.T) {
 			t.Fatal(err)
 		}
 		name := fmt.Sprintf("%08d-%08d", r[0], r[1])
-		if _, err := scan.Write(filepath.Join(cfg.Scan.DataDir, name), res); err != nil {
+		if _, err := scan.Write(filepath.Join(cfg.Store.Dir, name), res); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.RemoveAll(filepath.Join(cfg.Scan.DataDir, "00145000-00145003")); err != nil {
+	if err := os.RemoveAll(filepath.Join(cfg.Store.Dir, "00145000-00145003")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -722,7 +722,7 @@ func TestColdStartBeginsAtGenesis(t *testing.T) {
 	cfg.Source.Type = "mempool"
 	cfg.Source.BaseURL = "http://127.0.0.1:1"
 	cfg.Scan.Start = -1
-	cfg.Scan.DataDir = t.TempDir()
+	cfg.Store.Dir = t.TempDir()
 
 	src, err := Source(cfg)
 	if err != nil {
@@ -796,8 +796,8 @@ func TestRunWritesWinnerView(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -817,12 +817,12 @@ func TestRunWritesWinnerView(t *testing.T) {
 	// First run: scan the window; the winners file lands in the trie directory.
 	runToTip(New(cfg, lv.Logger, src))
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ranges[len(ranges)-1]
-	trieDir := trie.Dir(cfg.Scan.DataDir)
+	trieDir := trie.Dir(cfg.Store.Dir)
 
 	data, err := os.ReadFile(trie.WinnersPath(trieDir))
 	if err != nil {
@@ -932,8 +932,8 @@ func TestRunWritesEntityView(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -953,12 +953,12 @@ func TestRunWritesEntityView(t *testing.T) {
 	// First run: scan the window; the entities file lands in the trie directory.
 	runToTip(New(cfg, lv.Logger, src))
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ranges[len(ranges)-1]
-	trieDir := trie.Dir(cfg.Scan.DataDir)
+	trieDir := trie.Dir(cfg.Store.Dir)
 
 	data, err := os.ReadFile(trie.EntitiesPath(trieDir))
 	if err != nil {
@@ -1106,8 +1106,8 @@ func TestRunWritesWinnerShards(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -1128,12 +1128,12 @@ func TestRunWritesWinnerShards(t *testing.T) {
 	// directory.
 	runToTip(New(cfg, lv.Logger, src))
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ranges[len(ranges)-1]
-	trieDir := trie.Dir(cfg.Scan.DataDir)
+	trieDir := trie.Dir(cfg.Store.Dir)
 
 	md, err := os.ReadFile(trie.WinnersShardsManifestPath(trieDir))
 	if err != nil {
@@ -1230,8 +1230,8 @@ func TestRunWritesEntityShards(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -1252,12 +1252,12 @@ func TestRunWritesEntityShards(t *testing.T) {
 	// directory beside entities.jsonl.
 	runToTip(New(cfg, lv.Logger, src))
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ranges[len(ranges)-1]
-	trieDir := trie.Dir(cfg.Scan.DataDir)
+	trieDir := trie.Dir(cfg.Store.Dir)
 
 	md, err := os.ReadFile(trie.EntityShardsManifestPath(trieDir))
 	if err != nil {
@@ -1372,7 +1372,7 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 		go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -1387,7 +1387,7 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 				t.Fatal("daemon did not reach the fixture tip")
 			}
 		}
-		md, err := os.ReadFile(trie.ContentShardsManifestPath(trie.Dir(cfg.Scan.DataDir)))
+		md, err := os.ReadFile(trie.ContentShardsManifestPath(trie.Dir(cfg.Store.Dir)))
 		if err != nil {
 			t.Fatalf("read content shards manifest: %v", err)
 		}
@@ -1395,7 +1395,7 @@ func TestRunContentShardsStepBoundaryEquivalence(t *testing.T) {
 		if err := json.Unmarshal(md, &m); err != nil {
 			t.Fatalf("decode content shards manifest: %v", err)
 		}
-		return cfg.Scan.DataDir, &m
+		return cfg.Store.Dir, &m
 	}
 
 	singleDir, singleM := shardsAt(spendsTip - spendsFrom + 1) // one range: cold derivation
@@ -1471,8 +1471,8 @@ func TestRunWritesContentShards(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -1493,12 +1493,12 @@ func TestRunWritesContentShards(t *testing.T) {
 	// trie directory.
 	runToTip(New(cfg, lv.Logger, src))
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ranges[len(ranges)-1]
-	trieDir := trie.Dir(cfg.Scan.DataDir)
+	trieDir := trie.Dir(cfg.Store.Dir)
 
 	md, err := os.ReadFile(trie.ContentShardsManifestPath(trieDir))
 	if err != nil {
@@ -1596,8 +1596,8 @@ func TestRunWritesChannelShards(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -1617,12 +1617,12 @@ func TestRunWritesChannelShards(t *testing.T) {
 	// First run: scan the window; the channel manifest lands in the trie directory.
 	runToTip(New(cfg, lv.Logger, src))
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ranges[len(ranges)-1]
-	trieDir := trie.Dir(cfg.Scan.DataDir)
+	trieDir := trie.Dir(cfg.Store.Dir)
 
 	md, err := os.ReadFile(trie.ChannelShardsManifestPath(trieDir))
 	if err != nil {
@@ -1706,8 +1706,8 @@ func TestRunWritesNameShards(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -1728,12 +1728,12 @@ func TestRunWritesNameShards(t *testing.T) {
 	// directory.
 	runToTip(New(cfg, lv.Logger, src))
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ranges[len(ranges)-1]
-	trieDir := trie.Dir(cfg.Scan.DataDir)
+	trieDir := trie.Dir(cfg.Store.Dir)
 
 	md, err := os.ReadFile(trie.NameShardsManifestPath(trieDir))
 	if err != nil {
@@ -1849,8 +1849,8 @@ func TestRunReSeedsAfterFailedRange(t *testing.T) {
 	go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
 	deadline := time.After(15 * time.Second)
 	for {
-		if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-			highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+		if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+			highestVerified(t, cfg.Store.Dir) >= spendsTip {
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)
@@ -1866,7 +1866,7 @@ func TestRunReSeedsAfterFailedRange(t *testing.T) {
 		}
 	}
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1935,8 +1935,8 @@ func TestRunWritesUriShards(t *testing.T) {
 		go func() { done <- runner.Run(ctx) }()
 		deadline := time.After(15 * time.Second)
 		for {
-			if _, err := os.Stat(filepath.Join(cfg.Scan.DataDir, want)); err == nil &&
-				highestVerified(t, cfg.Scan.DataDir) >= spendsTip {
+			if _, err := os.Stat(filepath.Join(cfg.Store.Dir, want)); err == nil &&
+				highestVerified(t, cfg.Store.Dir) >= spendsTip {
 				cancel()
 				if err := <-done; err != nil {
 					t.Fatal(err)
@@ -1955,12 +1955,12 @@ func TestRunWritesUriShards(t *testing.T) {
 
 	runToTip(New(cfg, lv.Logger, src))
 
-	ranges, err := scan.VerifiedRanges(cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ranges[len(ranges)-1]
-	trieDir := trie.Dir(cfg.Scan.DataDir)
+	trieDir := trie.Dir(cfg.Store.Dir)
 
 	readManifest := func() trie.ShardManifest {
 		md, err := os.ReadFile(trie.UriShardsManifestPath(trieDir))

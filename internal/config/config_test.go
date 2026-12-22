@@ -30,7 +30,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	env := []string{
 		"LBRY_CLAIMER_SOURCE__TYPE=fixture",
 		"LBRY_CLAIMER_SOURCE__DIR=/tmp/blocks",
-		"LBRY_CLAIMER_SCAN__DATA_DIR=/tmp/out",
+		"LBRY_CLAIMER_STORE__DIR=/tmp/out",
 		"LBRY_CLAIMER_SCAN__DEPTH=50",
 		"LBRY_CLAIMER_LOGGING__LEVEL=debug",
 	}
@@ -41,7 +41,7 @@ func TestLoadEnvOverrides(t *testing.T) {
 	if cfg.Source.Type != "fixture" || cfg.Source.Dir != "/tmp/blocks" {
 		t.Fatalf("source = %+v", cfg.Source)
 	}
-	if cfg.Scan.DataDir != "/tmp/out" || cfg.Scan.Depth != 50 {
+	if cfg.Store.Dir != "/tmp/out" || cfg.Scan.Depth != 50 {
 		t.Fatalf("scan = %+v", cfg.Scan)
 	}
 	if cfg.Logging.Level != "debug" {

@@ -109,7 +109,7 @@ func (r *Runner) address() string {
 // Run blocks until ctx is cancelled. It returns nil on a clean stop and an
 // error only when the loop itself failed.
 func (r *Runner) Run(ctx context.Context) error {
-	ranges, err := scan.VerifiedRanges(r.cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(r.cfg.Store.Dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read output directory: %w", err)
 	}
@@ -123,9 +123,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if len(ranges) > 0 {
 		var err error
 		if r.cfg.Scan.Floor >= 0 {
-			_, err = scan.VerifyChainFloor(r.cfg.Scan.DataDir, r.cfg.Scan.Floor)
+			_, err = scan.VerifyChainFloor(r.cfg.Store.Dir, r.cfg.Scan.Floor)
 		} else {
-			_, err = scan.VerifyChain(r.cfg.Scan.DataDir)
+			_, err = scan.VerifyChain(r.cfg.Store.Dir)
 		}
 		if err != nil {
 			return fmt.Errorf("existing output is not a chain: %w", err)
@@ -210,7 +210,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		zap.String("source", r.cfg.Source.Type),
 		zap.String("address", r.address()),
 		zap.Int64("next_height", next),
-		zap.String("data_dir", r.cfg.Scan.DataDir),
+		zap.String("store_dir", r.cfg.Store.Dir),
 		zap.Duration("poll", time.Duration(r.cfg.Scan.Poll)*time.Second),
 		zap.Int64("trie_height", int64(r.ct.Height())),
 	)
@@ -283,7 +283,7 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 // far. The whole index is rewritten after each range; incremental updates are
 // deferred until a measurement demands them.
 func (r *Runner) writeIndex() error {
-	dir := index.Dir(r.cfg.Scan.DataDir)
+	dir := index.Dir(r.cfg.Store.Dir)
 	m, err := index.Build(dir, r.events)
 	if err != nil {
 		return fmt.Errorf("write index: %w", err)
@@ -331,7 +331,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		r.ext.Rollback()
 		return err
 	}
-	dir := scan.RangeDir(r.cfg.Scan.DataDir, from, to)
+	dir := scan.RangeDir(r.cfg.Store.Dir, from, to)
 	m, err := scan.Write(dir, res)
 	if err != nil {
 		r.ext.Rollback()
@@ -369,7 +369,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	// already consumed from the extractor. The checkpoint stays stale, so the
 	// next start sees the height and hash mismatch and rebuilds from verified
 	// coverage.
-	cpPath := trie.CheckpointPath(trie.Dir(r.cfg.Scan.DataDir))
+	cpPath := trie.CheckpointPath(trie.Dir(r.cfg.Store.Dir))
 	for _, chgs := range pending {
 		if err := trie.Apply(r.ct, chgs); err != nil {
 			return fmt.Errorf("%w: apply trie changes: %w", errTrieCommit, err)
@@ -521,7 +521,7 @@ func (r *Runner) startHeight(ctx context.Context, ranges []scan.Range) (int64, e
 // recovers without a wipe. Winners are only as complete as the coverage: a
 // floored archive's trie starts at its floor, like its event log.
 func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	cpPath := trie.CheckpointPath(dir)
 
 	if len(ranges) == 0 {
@@ -655,7 +655,7 @@ func (r *Runner) reconcileWinners(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	winners, m, err := trie.LoadWinners(dir)
 	if err == nil && m.Height == r.cp.Height && m.TrieHeight == r.cp.TrieHeight && m.TipHash == r.cp.Hash {
 		r.winners = winners
@@ -729,7 +729,7 @@ func (r *Runner) refreshWinners(pending [][]change.Change) error {
 // checkpoint state. Callers sit at a durability boundary: after a range's
 // checkpoint is saved, or after a reconcile rebuilt the view from coverage.
 func (r *Runner) writeWinners(height int64, tipHash string) (*trie.WinnersManifest, error) {
-	m, err := trie.WriteWinners(trie.Dir(r.cfg.Scan.DataDir), r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteWinners(trie.Dir(r.cfg.Store.Dir), r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write winners: %w", err)
 	}
@@ -747,7 +747,7 @@ func (r *Runner) reconcileWinnersShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.WinnersShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -763,7 +763,7 @@ func (r *Runner) reconcileWinnersShards(ranges []scan.Range) error {
 // checkpoint is saved, or after a reconcile rebuilt the shards from the winner
 // map.
 func (r *Runner) writeWinnersShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := trie.WriteWinnersShards(trie.Dir(r.cfg.Scan.DataDir), r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteWinnersShards(trie.Dir(r.cfg.Store.Dir), r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write winners shards: %w", err)
 	}
@@ -781,7 +781,7 @@ func (r *Runner) reconcileEntities(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.EntitiesBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -796,7 +796,7 @@ func (r *Runner) reconcileEntities(ranges []scan.Range) error {
 // checkpoint state. Callers sit at a durability boundary: after a range's
 // checkpoint is saved, or after a reconcile rebuilt the view from coverage.
 func (r *Runner) writeEntities(height int64, tipHash string) (*trie.EntitiesManifest, error) {
-	m, err := trie.WriteEntities(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteEntities(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write entities: %w", err)
 	}
@@ -814,7 +814,7 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.EntityShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -829,7 +829,7 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 // checkpoint state. Callers sit at a durability boundary: after a range's
 // checkpoint is saved, or after a reconcile rebuilt the shards from coverage.
 func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := trie.WriteEntityShards(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteEntityShards(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write entity shards: %w", err)
 	}
@@ -842,7 +842,7 @@ func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.ShardMan
 // commit window uses this; the reconcile paths write the views separately
 // because they run once at start.
 func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesManifest, *trie.ShardManifest, error) {
-	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("write entity views: %w", err)
 	}
@@ -861,7 +861,7 @@ func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.ContentShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -878,7 +878,7 @@ func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 // coverage. Only the slots the set marks dirty are re-committed; the rest keep
 // the files already on disk.
 func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.contentShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.contentShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write content shards: %w", err)
 	}
@@ -897,7 +897,7 @@ func (r *Runner) reconcileTokenShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.TokenShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -919,7 +919,7 @@ func (r *Runner) reconcileChannelShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.ChannelShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -937,7 +937,7 @@ func (r *Runner) reconcileNameShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.NameShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -954,7 +954,7 @@ func (r *Runner) reconcileNameShards(ranges []scan.Range) error {
 // coverage. Only the slots the set marks dirty are re-committed; the rest keep
 // the files already on disk.
 func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.tokenShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.tokenShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write token shards: %w", err)
 	}
@@ -968,7 +968,7 @@ func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.ShardMani
 // coverage. Only the slots the set marks dirty are re-committed; the rest keep
 // the files already on disk.
 func (r *Runner) writeChannelShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.channelShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.channelShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write channel shards: %w", err)
 	}
@@ -982,7 +982,7 @@ func (r *Runner) writeChannelShards(height int64, tipHash string) (*trie.ShardMa
 // is position-global, so the commit re-packs the directory and skips only chunk files
 // whose bytes are unchanged.
 func (r *Runner) writeNameShards(height int64, tipHash string) (*trie.NameShardsManifest, error) {
-	m, err := r.nameShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.nameShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write name shards: %w", err)
 	}
@@ -997,7 +997,7 @@ func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.UriShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -1013,7 +1013,7 @@ func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
 // checkpoint saved, or after a reconcile committed the seeded coverage. Only the slots
 // the set marks dirty are re-committed; the rest keep the files already on disk.
 func (r *Runner) writeURIShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.uriShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.uriShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write uri shards: %w", err)
 	}
