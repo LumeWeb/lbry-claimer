@@ -140,6 +140,39 @@ first; do not do it unilaterally.
 **Defaults.** State them structurally with `DefaultText`, and use `HideDefault`
 where there is no default. Prose `(required)` stays.
 
+## Algorithms for agents
+
+- Slot placement lives in `shardSlot` in `internal/trie/shardstore.go`: SHA-256 over
+  the pinned domain concatenated with the key, read as a big-endian uint16, masked
+  to the view's bit count. File-name width follows the bit count. Never hardcode a
+  width, slot count, or file name per view; `newShardScheme` owns the on-disk names.
+- The fold invariant lives in `SlotSet.Add`: sort by the view comparator, collapse
+  each adjacent run of equal items keeping the last row, mark dirty. Order and
+  equality arrive as per-view functions, so the generic holds no view knowledge.
+- The token view keeps its own buffers on purpose: it merges by key against the
+  slot's history and caps rows per token. That is a documented boundary, not drift;
+  do not fold it into `SlotSet`.
+- Pointer rows derive through `declaringValues`, which owns the op whitelist and the
+  skip-not-fatal policy once. The channel view verifies signatures itself and does
+  not use that helper.
+- The name directory has no hash slots and no placement domain: chunks of
+  `nameChunkSize` in global lowercase order, a boundaries list in its manifest, and
+  a locate-then-walk binary search on lowercased boundaries for prefix queries.
+- Commit order per range: range files, then the range manifest, then the index,
+  then trie apply, then the checkpoint, then winners, winner shards, entities,
+  entity shards, content, token, channel, name, uri. Derived-view write failures
+  wrap `errTrieCommit`; a stale or missing view is rebuilt from verified coverage.
+- Identities are pinned by `TestCommitmentIdentities` (formats, domains, bit counts)
+  and `TestShardSchemeNaming` (file-name scheme). Changing one invalidates every
+  range and view already written; change it only with the user's approval.
+- Adding a view: pick a scheme key, pin format/domain/bits in `trie_test.go`, derive
+  rows through `declaringValues`, alias or build a `SlotSet`, add the exported
+  dir/manifest/bound/lookup wrappers, wire the daemon with its log line, and document
+  it in README and `docs/archive.md`.
+- Client-facing docs live in `docs/archive.md` with runnable examples in
+  `docs/examples/`. Keep those examples executable against fixture output; a doc
+  example that has never run is a claim, not documentation.
+
 ## Tests
 
 - Assert output, not only exit codes.
