@@ -177,39 +177,24 @@ func (l *FileLedger) Shipped(digest string) bool {
 	return ok
 }
 
-// Record appends the digest and rewrites the file atomically.
+// Record appends one digest line and syncs it. Rewriting the whole file after
+// every range would make a long run quadratic; progress is append-only, and a
+// torn line left by a crash is skipped when the ledger loads.
 func (l *FileLedger) Record(digest string) error {
 	if _, ok := l.digest[digest]; ok {
 		return nil
 	}
-	l.digest[digest] = struct{}{}
-	rows := make([][]byte, 0, len(l.digest))
-	for d := range l.digest {
-		line, err := json.Marshal(struct {
-			Digest string `json:"digest"`
-		}{Digest: d})
-		if err != nil {
-			return err
-		}
-		rows = append(rows, line)
-	}
-	tmp := l.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	line, err := json.Marshal(struct {
+		Digest string `json:"digest"`
+	}{Digest: digest})
 	if err != nil {
 		return err
 	}
-	w := bufio.NewWriter(f)
-	for _, r := range rows {
-		if _, err := w.Write(r); err != nil {
-			_ = f.Close()
-			return err
-		}
-		if _, err := w.Write([]byte("\n")); err != nil {
-			_ = f.Close()
-			return err
-		}
+	f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
 	}
-	if err := w.Flush(); err != nil {
+	if _, err := f.Write(append(line, '\n')); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -220,7 +205,8 @@ func (l *FileLedger) Record(digest string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, l.path)
+	l.digest[digest] = struct{}{}
+	return nil
 }
 
 // Stdio returns a Terminal over the process streams. IsTTY reports whether

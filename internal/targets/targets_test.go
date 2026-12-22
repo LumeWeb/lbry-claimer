@@ -3,6 +3,7 @@ package targets
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -103,5 +104,43 @@ func TestFileLedgerLeavesNoTempOnSuccess(t *testing.T) {
 	}
 	if string(data) != "{\"digest\":\"abc\"}\n" {
 		t.Fatalf("ledger content = %q", data)
+	}
+}
+
+func TestFileLedgerAppendsWithoutRewriting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shipped.jsonl")
+	l, err := OpenLedger(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"a", "a", "b"} {
+		if err := l.Record(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("ledger lines = %d, want 2: %q", len(lines), data)
+	}
+	reloaded, err := OpenLedger(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Shipped("a") || !reloaded.Shipped("b") {
+		t.Fatalf("reloaded ledger lost digests: %v", reloaded.Shipped("a"))
+	}
+	if err := os.WriteFile(path, append(data, []byte("{torn\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withTorn, err := OpenLedger(path)
+	if err != nil {
+		t.Fatalf("torn line rejected the ledger: %v", err)
+	}
+	if !withTorn.Shipped("a") {
+		t.Fatal("torn line lost earlier digests")
 	}
 }
