@@ -78,3 +78,15 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		t.Fatal("expected fixture dir error")
 	}
 }
+
+func TestValidateRejectsDuplicateTargetNames(t *testing.T) {
+	cfg := Default()
+	cfg.Targets = []TargetConfig{
+		{Type: "dir", Name: "same", Dir: "a"},
+		{Type: "dir", Name: "same", Dir: "b"},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected duplicate name rejection")
+	}
+}

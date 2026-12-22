@@ -140,6 +140,14 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("targets[%d]: unsupported type %q", i, t.Type)
 		}
 	}
+	seen := make(map[string]int, len(c.Targets))
+	for i, t := range c.Targets {
+		name := t.TargetName(i)
+		if prev, ok := seen[name]; ok {
+			return fmt.Errorf("targets[%d]: duplicate name %q, also targets[%d]", i, name, prev)
+		}
+		seen[name] = i
+	}
 	if err := c.Logging.Validate(); err != nil {
 		return err
 	}
