@@ -18,7 +18,7 @@ func VerifyEventInTx(ev Event, rawTx []byte) error {
 	if tx.TxHash().String() != ev.TxID {
 		return fmt.Errorf("txid mismatch: got %s want %s", tx.TxHash().String(), ev.TxID)
 	}
-	if int(ev.Vout) >= len(tx.TxOut) {
+	if ev.Vout >= uint32(len(tx.TxOut)) {
 		return fmt.Errorf("vout %d out of range (%d outputs)", ev.Vout, len(tx.TxOut))
 	}
 	cs, err := txscript.ExtractClaimScript(tx.TxOut[ev.Vout].PkScript)

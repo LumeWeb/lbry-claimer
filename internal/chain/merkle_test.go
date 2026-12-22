@@ -34,6 +34,19 @@ func claimTx(t *testing.T, name, value string, amount int64) ([]byte, chainhash.
 	return buf.Bytes(), tx.TxHash()
 }
 
+// TestVerifyEventInTxHugeVoutRejected asserts an out-of-range vout is rejected
+// rather than indexing past the outputs. The cast-free comparison matters on
+// 32-bit builds, where int(ev.Vout) would wrap negative for vouts at or above
+// 2^31; on 64-bit builds both shapes reject, so this test documents intent and
+// guards the index, not the wrap.
+func TestVerifyEventInTxHugeVoutRejected(t *testing.T) {
+	raw, txid := claimTx(t, "some-name", "value", 1)
+	ev := Event{TxID: txid.String(), Vout: 1 << 31, Name: "some-name", Op: "CLAIMNAME", ClaimID: DisplayID(make([]byte, 20))}
+	if err := VerifyEventInTx(ev, raw); err == nil {
+		t.Fatal("huge vout accepted")
+	}
+}
+
 // Cross-checked by an independent Python hashlib implementation against the
 // OP_CLAIMNAME output in tx 0531f702... vout 0.
 func TestClaimIDFromOutpointKnownVector(t *testing.T) {
