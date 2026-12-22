@@ -57,17 +57,16 @@ def main() -> int:
         return 1
 
     # A claim survives only where every token carries it; keep the newest height.
+    sets = [{r["claim_id"] for r in rows} for rows in per_token]
+    common = set.intersection(*sets)
     best = {}
     for rows in per_token:
-        seen = set()
         for row in rows:
-            cid = row["claim_id"]
-            if cid in seen:
+            if row["claim_id"] not in common:
                 continue
-            seen.add(cid)
-            cur = best.get(cid)
+            cur = best.get(row["claim_id"])
             if cur is None or row["height"] > cur["height"]:
-                best[cid] = {"claim_id": cid, "height": row["height"], "name": row["name"]}
+                best[row["claim_id"]] = {"claim_id": row["claim_id"], "height": row["height"], "name": row["name"]}
 
     for row in sorted(best.values(), key=lambda r: (-r["height"], r["claim_id"])):
         print(json.dumps(row, ensure_ascii=False))
