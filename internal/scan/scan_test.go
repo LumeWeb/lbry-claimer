@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/source"
+	lbrychain "go.lumeweb.com/liblbry/chain"
 )
 
 func fixtureScanner(t *testing.T) *Scanner {
@@ -103,8 +103,8 @@ func TestWriteVerifyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) < chain.HeaderSize {
-		t.Fatalf("header file is %d bytes, want at least %d", len(raw), chain.HeaderSize)
+	if len(raw) < lbrychain.HeaderSize {
+		t.Fatalf("header file is %d bytes, want at least %d", len(raw), lbrychain.HeaderSize)
 	}
 	changed = append([]byte(nil), raw...)
 	if changed[0] == 0 {

@@ -11,6 +11,7 @@ import (
 	"github.com/lbryio/lbcd/wire"
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/claim"
+	lbrychain "go.lumeweb.com/liblbry/chain"
 )
 
 // BlockTxIDs lists the transaction IDs of one block, in block order and
@@ -94,7 +95,7 @@ func verifyBlockTxIDs(path string, headers map[int64]HeaderRecord, from, to int6
 		if len(ids) == 0 {
 			return fmt.Errorf("tx ids at height %d: empty list", rec.Height)
 		}
-		if got := chain.MerkleRootFromIDs(ids).String(); got != hdr.MerkleRoot {
+		if got := lbrychain.MerkleRootFromIDs(ids).String(); got != hdr.MerkleRoot {
 			return fmt.Errorf("height %d: merkle root from tx ids %s, header says %s", rec.Height, got, hdr.MerkleRoot)
 		}
 		h.Write(line)

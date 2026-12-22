@@ -15,6 +15,7 @@ import (
 	"github.com/lbryio/lbcd/wire"
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/claim"
+	lbrychain "go.lumeweb.com/liblbry/chain"
 )
 
 func Verify(dir string) (*Manifest, error) {
@@ -42,11 +43,11 @@ func Verify(dir string) (*Manifest, error) {
 		return nil, fmt.Errorf("header root %s, manifest says %s", headerRoot, m.HeaderRoot)
 	}
 	for i, hdr := range parsed {
-		if err := chain.VerifyPoW(hdr); err != nil {
+		if err := lbrychain.VerifyPoW(lbrychain.LBRYParams(), hdr); err != nil {
 			return nil, fmt.Errorf("height %d: %w", m.From+int64(i), err)
 		}
 	}
-	if _, err := chain.VerifyDifficulty(parsed); err != nil {
+	if _, err := lbrychain.VerifyDifficulty(lbrychain.LBRYParams(), parsed); err != nil {
 		return nil, fmt.Errorf("difficulty: %w", err)
 	}
 	headerByHeight := make(map[int64]HeaderRecord, len(headers))
@@ -128,22 +129,22 @@ func verifyHeaders(path string, from int64) (string, []HeaderRecord, []*wire.Blo
 	if err != nil {
 		return "", nil, nil, err
 	}
-	if len(raw)%chain.HeaderSize != 0 {
+	if len(raw)%lbrychain.HeaderSize != 0 {
 		return "", nil, nil, fmt.Errorf("%s is %d bytes, not a multiple of %d",
-			path, len(raw), chain.HeaderSize)
+			path, len(raw), lbrychain.HeaderSize)
 	}
 
 	h := sha256.New()
 	h.Write([]byte(headerDomain))
-	count := len(raw) / chain.HeaderSize
+	count := len(raw) / lbrychain.HeaderSize
 	out := make([]HeaderRecord, 0, count)
 	parsed := make([]*wire.BlockHeader, 0, count)
 	var prevHash string
 
 	for i := 0; i < count; i++ {
-		bytes := raw[i*chain.HeaderSize : (i+1)*chain.HeaderSize]
+		bytes := raw[i*lbrychain.HeaderSize : (i+1)*lbrychain.HeaderSize]
 		height := from + int64(i)
-		hdr, err := chain.ParseHeader(bytes)
+		hdr, err := lbrychain.ParseHeader(bytes)
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("height %d: %w", height, err)
 		}
