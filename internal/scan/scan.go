@@ -131,59 +131,69 @@ func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 	}
 	res := &Result{From: from, To: to}
 	count := int(to-from) + 1
+	window := s.fetchConcurrency()
 
-	raws := make([][]byte, count)
-	hashes := make([]string, count)
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(s.fetchConcurrency())
-	for i := 0; i < count; i++ {
-		height := from + int64(i)
-		i := i
-		g.Go(func() error {
-			raw, hash, err := s.src.RawBlockAt(ctx, height)
-			if err != nil {
-				return fmt.Errorf("block %d: %w", height, err)
-			}
-			raws[i], hashes[i] = raw, hash
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-
-	for i := 0; i < count; i++ {
-		height := from + int64(i)
-		info, txs, err := chain.ExtractBlock(height, raws[i], hashes[i])
-		if err != nil {
-			return nil, fmt.Errorf("block %d: %w", height, err)
+	// Fetch and apply run window by window: a window holds at most `window`
+	// raw blocks in memory, so peak memory does not grow with scan depth. The
+	// windows themselves are height-ordered, so the spend index and the header
+	// link check still see ascending heights.
+	for off := 0; off < count; off += window {
+		end := off + window
+		if end > count {
+			end = count
 		}
-		if info.Height != height {
-			return nil, fmt.Errorf("block %d: extracted height %d", height, info.Height)
+		raws := make([][]byte, end-off)
+		hashes := make([]string, end-off)
+		g, ctx := errgroup.WithContext(ctx)
+		g.SetLimit(window)
+		for i := off; i < end; i++ {
+			height := from + int64(i)
+			i := i
+			g.Go(func() error {
+				raw, hash, err := s.src.RawBlockAt(ctx, height)
+				if err != nil {
+					return fmt.Errorf("block %d: %w", height, err)
+				}
+				raws[i-off], hashes[i-off] = raw, hash
+				return nil
+			})
 		}
-		if len(res.Headers) > 0 && info.PrevHash != res.Headers[len(res.Headers)-1].Hash {
-			return nil, fmt.Errorf("block %d: prev hash %s does not link to %s", height, info.PrevHash, res.Headers[len(res.Headers)-1].Hash)
-		}
-		res.Headers = append(res.Headers, HeaderRecord{
-			Height:     info.Height,
-			Hash:       info.Hash,
-			PrevHash:   info.PrevHash,
-			MerkleRoot: info.MerkleRoot,
-			// Copy: info.Header points into the raw block buffer.
-			Raw: append([]byte(nil), info.Header[:]...),
-		})
-		events := s.spends.ProcessBlock(info)
-		res.Events = append(res.Events, events...)
-		txids, err := buildBlockTxIDs(height, raws[i], events)
-		if err != nil {
+		if err := g.Wait(); err != nil {
 			return nil, err
 		}
-		if txids != nil {
-			res.TxIDBlocks = append(res.TxIDBlocks, *txids)
-		}
-		if s.OnBlock != nil {
-			if err := s.OnBlock(height, txs); err != nil {
+		for i := off; i < end; i++ {
+			height := from + int64(i)
+			info, txs, err := chain.ExtractBlock(height, raws[i-off], hashes[i-off])
+			if err != nil {
 				return nil, fmt.Errorf("block %d: %w", height, err)
+			}
+			if info.Height != height {
+				return nil, fmt.Errorf("block %d: extracted height %d", height, info.Height)
+			}
+			if len(res.Headers) > 0 && info.PrevHash != res.Headers[len(res.Headers)-1].Hash {
+				return nil, fmt.Errorf("block %d: prev hash %s does not link to %s", height, info.PrevHash, res.Headers[len(res.Headers)-1].Hash)
+			}
+			res.Headers = append(res.Headers, HeaderRecord{
+				Height:     info.Height,
+				Hash:       info.Hash,
+				PrevHash:   info.PrevHash,
+				MerkleRoot: info.MerkleRoot,
+				// Copy: info.Header points into the raw block buffer.
+				Raw: append([]byte(nil), info.Header[:]...),
+			})
+			events := s.spends.ProcessBlock(info)
+			res.Events = append(res.Events, events...)
+			txids, err := buildBlockTxIDs(height, raws[i-off], events)
+			if err != nil {
+				return nil, err
+			}
+			if txids != nil {
+				res.TxIDBlocks = append(res.TxIDBlocks, *txids)
+			}
+			if s.OnBlock != nil {
+				if err := s.OnBlock(height, txs); err != nil {
+					return nil, fmt.Errorf("block %d: %w", height, err)
+				}
 			}
 		}
 	}

@@ -298,6 +298,9 @@ func TestScanAppliesInHeightOrder(t *testing.T) {
 	if src.maxInflight < 2 {
 		t.Fatalf("max in-flight fetches = %d, want > 1: the concurrency path never ran", src.maxInflight)
 	}
+	if src.maxInflight > 8 {
+		t.Fatalf("max in-flight fetches = %d, want <= 8: the window bound leaked", src.maxInflight)
+	}
 	for i, h := range res.Headers {
 		if h.Height != 145000+int64(i) {
 			t.Fatalf("header %d has height %d", i, h.Height)
