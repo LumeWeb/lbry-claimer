@@ -5,12 +5,14 @@ import (
 	"testing"
 
 	"github.com/lbryio/lbcd/wire"
+
+	lbrychain "go.lumeweb.com/liblbry/chain"
 )
 
 func parseHeaderPack(raw []byte) ([]*wire.BlockHeader, error) {
 	var headers []*wire.BlockHeader
-	for i := 0; i+HeaderSize <= len(raw); i += HeaderSize {
-		h, err := ParseHeader(raw[i : i+HeaderSize])
+	for i := 0; i+lbrychain.HeaderSize <= len(raw); i += lbrychain.HeaderSize {
+		h, err := lbrychain.ParseHeader(raw[i : i+lbrychain.HeaderSize])
 		if err != nil {
 			return nil, err
 		}
@@ -28,7 +30,7 @@ func TestVerifyDifficultyRealHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checked, err := VerifyDifficulty(headers)
+	checked, err := lbrychain.VerifyDifficulty(lbrychain.LBRYParams(), headers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +39,7 @@ func TestVerifyDifficultyRealHeaders(t *testing.T) {
 	}
 
 	headers[5].Bits ^= 1
-	if _, err := VerifyDifficulty(headers); err == nil {
+	if _, err := lbrychain.VerifyDifficulty(lbrychain.LBRYParams(), headers); err == nil {
 		t.Fatal("corrupt Bits accepted")
 	}
 }
@@ -51,7 +53,7 @@ func TestVerifyDifficultyRecentHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := VerifyDifficulty(headers)
+	n, err := lbrychain.VerifyDifficulty(lbrychain.LBRYParams(), headers)
 	if err != nil {
 		t.Fatal(err)
 	}
