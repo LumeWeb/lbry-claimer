@@ -362,13 +362,19 @@ stored lowercased and trimmed with punctuation intact, so `ak-47` matches a tag
 spelled exactly that. Title words are maximal runs of letters and digits after
 lowercasing, so a title phrase contributes one key per word and its punctuation
 never appears in a title key; the same text split as two words queries two keys.
-The writer's split is worth mirroring when you extract phrases yourself:
+The writer's split is worth mirroring when you extract phrases yourself. Go tests
+`unicode.IsLetter` and `unicode.IsDigit`, which are the Unicode categories `L*`
+and `Nd`; Python's `isalpha` and `isdigit` are not those tests (`²` is a digit to
+`isdigit` but a separator to `IsDigit`), so the mirror asks for the categories:
 
 ```python
+import unicodedata
+
 def title_tokens(title):
     runs, cur = [], ""
     for ch in title.lower():
-        if ch.isalpha() or ch.isdigit():
+        cat = unicodedata.category(ch)
+        if cat.startswith("L") or cat == "Nd":
             cur += ch
         elif cur:
             runs.append(cur)
@@ -377,6 +383,9 @@ def title_tokens(title):
         runs.append(cur)
     return runs
 ```
+
+That is the writer's rule character for character: `²` splits a run, letters and
+Nd digits join one.
 
 2. Resolve each word to one slot and verify its body against the header before
    using any row. The placement line is the same formula every slot view uses:
