@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 
 	"github.com/lbryio/lbcd/wire"
+	"golang.org/x/sync/errgroup"
 
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 	"go.lumeweb.com/lbry-claimer/internal/claim"
@@ -103,6 +104,10 @@ type Scanner struct {
 	// range is scanned, after its header links check out. The daemon uses it to
 	// feed the claim trie without re-parsing; a non-nil error fails the range.
 	OnBlock func(height int64, txs []*wire.MsgTx) error
+	// FetchConcurrency bounds how many block fetches are in flight at once.
+	// Zero or one means serial. Extraction and the spend index stay ordered by
+	// height regardless, so only the network fetches overlap.
+	FetchConcurrency int
 }
 
 func New(src source.BlockSource) *Scanner { return &Scanner{src: src, spends: claim.NewSpendIndex()} }
@@ -115,22 +120,41 @@ func New(src source.BlockSource) *Scanner { return &Scanner{src: src, spends: cl
 // failed range to restore what the attempt consumed before retrying it.
 func (s *Scanner) Seed(events []chain.Event) { s.spends.Restore(events) }
 
-// Scan fetches [from, to] in order. Concurrency is deliberately deferred: the
-// first pass is about proving the event stream and its roots, not throughput.
-// The spend index is shared across calls, so a scanner must not be scanned
-// concurrently.
+// Scan fetches [from, to] with bounded concurrency and applies it in order.
+// Fetches run in flight together; extraction, the header link check, and the
+// spend index stay strictly ordered by height, so validation never depends on
+// arrival order. The spend index is shared across calls, so a scanner must not
+// be scanned concurrently.
 func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 	if from < 0 || to < from {
 		return nil, fmt.Errorf("scan range: from=%d to=%d", from, to)
 	}
 	res := &Result{From: from, To: to}
+	count := int(to-from) + 1
 
-	for height := from; height <= to; height++ {
-		raw, hash, err := s.src.RawBlockAt(ctx, height)
-		if err != nil {
-			return nil, fmt.Errorf("block %d: %w", height, err)
-		}
-		info, txs, err := chain.ExtractBlock(height, raw, hash)
+	raws := make([][]byte, count)
+	hashes := make([]string, count)
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(s.fetchConcurrency())
+	for i := 0; i < count; i++ {
+		height := from + int64(i)
+		i := i
+		g.Go(func() error {
+			raw, hash, err := s.src.RawBlockAt(ctx, height)
+			if err != nil {
+				return fmt.Errorf("block %d: %w", height, err)
+			}
+			raws[i], hashes[i] = raw, hash
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+
+	for i := 0; i < count; i++ {
+		height := from + int64(i)
+		info, txs, err := chain.ExtractBlock(height, raws[i], hashes[i])
 		if err != nil {
 			return nil, fmt.Errorf("block %d: %w", height, err)
 		}
@@ -150,7 +174,7 @@ func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 		})
 		events := s.spends.ProcessBlock(info)
 		res.Events = append(res.Events, events...)
-		txids, err := buildBlockTxIDs(height, raw, events)
+		txids, err := buildBlockTxIDs(height, raws[i], events)
 		if err != nil {
 			return nil, err
 		}
@@ -167,6 +191,14 @@ func (s *Scanner) Scan(ctx context.Context, from, to int64) (*Result, error) {
 		return nil, err
 	}
 	return res, nil
+}
+
+// fetchConcurrency returns the bound on in-flight fetches, at least one.
+func (s *Scanner) fetchConcurrency() int {
+	if s.FetchConcurrency > 1 {
+		return s.FetchConcurrency
+	}
+	return 1
 }
 
 // PrevHash is the hash of the block before the range, taken from the first
