@@ -67,10 +67,12 @@ func TestHTTPHandlerServesMirroredFiles(t *testing.T) {
 func TestHTTPServeAnswersThenStopsOnCancel(t *testing.T) {
 	store := testStore(t)
 	dest := t.TempDir()
-	target := NewHTTP("http-0", store, dest, "127.0.0.1:18099")
+	// An ephemeral port keeps the test independent of anything else on the host.
+	target := NewHTTP("http-0", store, dest, "127.0.0.1:0")
 	if err := target.Setup(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
+	base := "http://" + target.ln.Addr().String()
 	batch := testBatch(store)
 	objects, err := target.Plan(batch)
 	if err != nil {
@@ -90,7 +92,7 @@ func TestHTTPServeAnswersThenStopsOnCancel(t *testing.T) {
 
 	var resp *http.Response
 	for i := 0; i < 50; i++ {
-		resp, err = http.Get("http://127.0.0.1:18099/00000000-00000099/values.bin")
+		resp, err = http.Get(base + "/00000000-00000099/values.bin")
 		if err == nil {
 			break
 		}
