@@ -3,7 +3,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -626,27 +625,33 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 	}
 	r.ct = ct
 	ext := trie.ForRebuild()
-	var lastHash string
-	for h := ranges[0].From; h <= last; h++ {
-		raw, hash, err := r.src.RawBlockAt(ctx, h)
+	// Rebuild replays verified coverage through the same bounded-concurrency
+	// scan path the loop uses, so a rebuild over tens of thousands of blocks
+	// fetches in windows instead of one request per block.
+	sc := scan.New(r.src)
+	sc.FetchConcurrency = int(r.cfg.Scan.FetchConcurrency)
+	sc.OnBlock = func(height int64, txs []*wire.MsgTx) error {
+		chgs, err := ext.ChangesForBlock(txs)
 		if err != nil {
-			return fmt.Errorf("rebuild claimtrie block %d: %w", h, err)
-		}
-		var block wire.MsgBlock
-		if err := block.Deserialize(bytes.NewReader(raw)); err != nil {
-			return fmt.Errorf("rebuild claimtrie deserialize block %d: %w", h, err)
-		}
-		chgs, err := ext.ChangesForBlock(block.Transactions)
-		if err != nil {
-			return fmt.Errorf("rebuild claimtrie changes for block %d: %w", h, err)
+			return fmt.Errorf("rebuild claimtrie changes for block %d: %w", height, err)
 		}
 		if err := trie.Apply(ct, chgs); err != nil {
-			return fmt.Errorf("rebuild claimtrie apply at block %d: %w", h, err)
+			return fmt.Errorf("rebuild claimtrie apply at block %d: %w", height, err)
 		}
 		if err := ct.AppendBlock(false); err != nil {
-			return fmt.Errorf("rebuild claimtrie append block %d: %w", h, err)
+			return fmt.Errorf("rebuild claimtrie append block %d: %w", height, err)
 		}
-		lastHash = hash
+		return nil
+	}
+	var lastHash string
+	for _, rng := range ranges {
+		res, err := sc.Scan(ctx, rng.From, rng.To)
+		if err != nil {
+			return fmt.Errorf("rebuild claimtrie %d-%d: %w", rng.From, rng.To, err)
+		}
+		if n := len(res.Headers); n > 0 {
+			lastHash = res.Headers[n-1].Hash
+		}
 	}
 	newCp := trie.Checkpoint{
 		Height:     last,
