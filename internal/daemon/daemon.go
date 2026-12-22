@@ -1116,12 +1116,19 @@ func (r *Runner) reshipPending(ctx context.Context, ranges []scan.Range) error {
 			return fmt.Errorf("open ledger %s: %w", t.Name(), err)
 		}
 		for _, rng := range ranges {
-			batch, err := r.buildBatch(rng.Dir, rng.From, rng.To, rng.Manifest.TipHash)
+			// The batch digest depends only on manifest.json, so check the
+			// ledger before hashing every file: a restart with everything
+			// shipped must not re-read the whole store per target.
+			digest, err := manifestDigest(rng.Dir)
 			if err != nil {
 				return err
 			}
-			if ledger.Shipped(batch.Digest) {
+			if ledger.Shipped(digest) {
 				continue
+			}
+			batch, err := r.buildBatch(rng.Dir, rng.From, rng.To, rng.Manifest.TipHash)
+			if err != nil {
+				return err
 			}
 			objects, err := t.Plan(batch)
 			if err != nil {
@@ -1204,9 +1211,18 @@ func (r *Runner) ledgerFor(name string) (*targets.FileLedger, error) {
 	return l, nil
 }
 
+// manifestDigest returns the sha256 hex digest of one range's manifest.json.
+func manifestDigest(dir string) (string, error) {
+	digest, _, err := digestFile(scan.RangeManifestPath(dir))
+	if err != nil {
+		return "", fmt.Errorf("digest manifest: %w", err)
+	}
+	return digest, nil
+}
+
 // rangeArtifactKind names the class of a file inside a range directory.
 func rangeArtifactKind(name string) targets.ArtifactKind {
-	if name == "manifest.json" {
+	if scan.IsRangeManifest(name) {
 		return targets.KindRangeManifest
 	}
 	return targets.KindRangeFile
