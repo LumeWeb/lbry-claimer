@@ -6,6 +6,16 @@ Usage: search_tokens.py DATA_DIR TOKEN [TOKEN ...]
 Each word resolves to one slot file; a claim survives only if every word's rows
 carry it. Results sort by height, newest first. The token view caps each token to
 its newest entries, so a very common word can drop older claims from the result.
+
+Two key forms exist in the index. Whole tags are stored lowercased and trimmed
+with their punctuation intact, so "ak-47" matches a tag spelled exactly that.
+Title words are maximal runs of letters and digits after lowercasing, so a title
+phrase contributes one key per word and punctuation inside it never appears in a
+title key. Query with the form you mean.
+
+Python's str.lower is a full lowercase mapping, not Go's simple one; they differ
+on a few characters whose lowercase expands (such as U+0130), which would hash to
+a different slot. This script refuses such a word in the query.
 """
 
 import hashlib
@@ -48,7 +58,16 @@ def main() -> int:
         print("usage: search_tokens.py DATA_DIR TOKEN [TOKEN ...]", file=sys.stderr)
         return 2
     data_dir = sys.argv[1]
-    tokens = [t.strip().lower() for t in sys.argv[2:]]
+    words = sys.argv[2:]
+    for w in words:
+        if any(len(c.lower()) != 1 for c in w):
+            print(
+                f"word {w!r} contains a character whose lowercase mapping differs "
+                "from Go's; it would hash to the wrong slot",
+                file=sys.stderr,
+            )
+            return 1
+    tokens = [w.strip().lower() for w in words]
 
     per_token = [rows_for(data_dir, t) for t in tokens]
     if not all(per_token):

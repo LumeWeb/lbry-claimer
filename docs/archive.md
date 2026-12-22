@@ -357,6 +357,27 @@ rows = [json.loads(line) for line in body.splitlines()
 tokens = [w.strip().lower() for w in query.split()]
 ```
 
+Two key forms sit in the index, and the query has to pick one. Whole tags are
+stored lowercased and trimmed with punctuation intact, so `ak-47` matches a tag
+spelled exactly that. Title words are maximal runs of letters and digits after
+lowercasing, so a title phrase contributes one key per word and its punctuation
+never appears in a title key; the same text split as two words queries two keys.
+The writer's split is worth mirroring when you extract phrases yourself:
+
+```python
+def title_tokens(title):
+    runs, cur = [], ""
+    for ch in title.lower():
+        if ch.isalpha() or ch.isdigit():
+            cur += ch
+        elif cur:
+            runs.append(cur)
+            cur = ""
+    if cur:
+        runs.append(cur)
+    return runs
+```
+
 2. Resolve each word to one slot and verify its body against the header before
    using any row. The placement line is the same formula every slot view uses:
 
