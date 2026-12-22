@@ -152,18 +152,34 @@ func OpenLedger(path string) (*FileLedger, error) {
 	}
 	defer func() { _ = f.Close() }()
 	r := bufio.NewReader(f)
+	var offset, good int64
+	torn := false
 	for {
 		line, err := r.ReadBytes('\n')
 		if len(line) > 0 {
-			var row struct {
-				Digest string `json:"digest"`
+			if line[len(line)-1] == '\n' {
+				good = offset + int64(len(line))
+				var row struct {
+					Digest string `json:"digest"`
+				}
+				if err := json.Unmarshal(line, &row); err == nil && row.Digest != "" {
+					l.digest[row.Digest] = struct{}{}
+				}
+			} else {
+				// A crash mid-write leaves a partial line with no trailing
+				// newline; dropping it here keeps the next append from merging
+				// onto it and losing both records.
+				torn = true
 			}
-			if err := json.Unmarshal(line, &row); err == nil && row.Digest != "" {
-				l.digest[row.Digest] = struct{}{}
-			}
+			offset += int64(len(line))
 		}
 		if err != nil {
 			if err == io.EOF {
+				if torn {
+					if terr := os.Truncate(l.path, good); terr != nil {
+						return nil, terr
+					}
+				}
 				return l, nil
 			}
 			return nil, err

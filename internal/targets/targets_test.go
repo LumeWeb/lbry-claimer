@@ -144,3 +144,40 @@ func TestFileLedgerAppendsWithoutRewriting(t *testing.T) {
 		t.Fatal("torn line lost earlier digests")
 	}
 }
+
+func TestFileLedgerDropsTornTailOnLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "shipped.jsonl")
+	good := []byte("{\"digest\":\"a\"}\n")
+	torn := []byte("{\"digest\":\"b\"")
+	if err := os.WriteFile(path, append(append([]byte{}, good...), torn...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := OpenLedger(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !l.Shipped("a") {
+		t.Fatal("complete record lost")
+	}
+	if l.Shipped("b") {
+		t.Fatal("torn record loaded as complete")
+	}
+	if err := l.Record("c"); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := OpenLedger(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Shipped("a") || !reloaded.Shipped("c") {
+		t.Fatalf("append after torn tail lost digests: a=%v c=%v", reloaded.Shipped("a"), reloaded.Shipped("c"))
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("lines after append = %d, want 2: %q", len(lines), data)
+	}
+}
