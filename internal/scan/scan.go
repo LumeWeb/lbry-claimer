@@ -40,6 +40,13 @@ const (
 	valuesName   = "values.bin"
 )
 
+// RangeManifestPath returns the path of a range's manifest. Callers outside
+// scan must not build this name by hand.
+func RangeManifestPath(dir string) string { return filepath.Join(dir, manifestName) }
+
+// IsRangeManifest reports whether name is the range manifest file.
+func IsRangeManifest(name string) bool { return name == manifestName }
+
 // HeaderRecord is the in-memory form of a block header. Only the fields that
 // something reads are kept: Height keys the header map, Hash and PrevHash link
 // the range and bind the manifest, and MerkleRoot is what the block's recorded

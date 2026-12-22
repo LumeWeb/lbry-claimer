@@ -54,13 +54,44 @@ Unknown keys are rejected.
 | `scan.start` | unset | height to begin from. Unset begins at genesis on a cold run and resumes above the last verified range on a warm one |
 | `scan.depth` | 100 | blocks in one range directory |
 | `scan.poll` | 30 | seconds between ranges |
-| `scan.data_dir` | `data` | where the ranges live |
+| `store.dir` | `data` | where the ranges, index and trie live; the single source of truth |
+| `state.dir` | `$XDG_STATE_HOME/lbry-claimer`, else `~/.local/state/lbry-claimer` | machine-local progress such as target ledgers; never inside the store |
+| `targets` | none | shipping destinations, one entry each; see Shipping targets |
 | `scan.verify` | true | re-read and check each range the daemon writes |
 | `scan.floor` | unset | height the ranges on disk must begin at; checked when the daemon starts |
 
 Environment overrides use the `LBRY_CLAIMER_` prefix, with `__` for nesting:
 
     LBRY_CLAIMER_LOGGING__LEVEL=debug LBRY_CLAIMER_SCAN__DEPTH=500 ./lbry-claimer
+
+## Shipping targets
+
+A target copies each committed range out of the store once its commit window is
+closed. Targets are read-only consumers: the store stays the source of truth, and
+each target keeps a `shipped.jsonl` ledger under `state.dir`, so progress survives
+restarts without touching the store.
+
+| type | keys | behaviour |
+|---|---|---|
+| `dir` | `dir` | mirror store-relative paths into another directory, writing through a temp file then renaming |
+| `http` | `dir`, `addr` | the same mirror exposed read-only over HTTP rooted at the mirror; no API and no tokens |
+
+`http` is the `dir` mirror wrapped in a server: it ships the same bytes and serves
+them. An object carries either a store path, raw bytes, or a symlink target, so a
+destination that can link objects gets links instead of copies.
+
+    targets:
+      - type: dir
+        name: mirror
+        dir: /mnt/mirror
+      - type: http
+        name: public
+        dir: /mnt/mirror
+        addr: 127.0.0.1:8080
+
+`lbry-claimer target-setup [NAME]` configures declared targets once, taking over
+the terminal where a driver needs it. A target that cannot be configured ends the
+daemon before any scan work begins.
 
 ## What a range holds
 

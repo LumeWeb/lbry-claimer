@@ -116,6 +116,13 @@ slot's sha256 on fetch.
 
 **Structs.** Keep only fields something reads.
 
+**Targets.** Shipping happens only after a range's commit window closes, through
+`internal/targets`: the store stays the source of truth and each target keeps its
+ledger under `state.dir`, never inside the store. The `http` target is the `dir`
+mirror wrapped in a read-only server, not an API client. `BuildTargets` in the
+daemon and the validation in `internal/config` are the only places that know a
+target type; a new driver adds one arm to each plus its tests.
+
 **Commitment identities.** `scan.Format`, `headerDomain`, `eventDomain`, and
 `txidDomain` are written into every manifest and hashed into every root. `index.Format` and the
 three view domains in `internal/index` follow the same rule, as do

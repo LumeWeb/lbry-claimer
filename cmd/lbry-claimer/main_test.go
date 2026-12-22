@@ -16,7 +16,7 @@ import (
 func TestConfigPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	yaml := "version: 1\nsource:\n  type: mempool\n  base_url: https://yaml.example\nscan:\n  data_dir: /from/yaml\n  depth: 7\n"
+	yaml := "version: 1\nsource:\n  type: mempool\n  base_url: https://yaml.example\nstore:\n  dir: /from/yaml\nscan:\n  depth: 7\n"
 	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestConfigPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Source.BaseURL != "https://yaml.example" || cfg.Scan.Depth != 7 || cfg.Scan.DataDir != "/from/yaml" {
+	if cfg.Source.BaseURL != "https://yaml.example" || cfg.Scan.Depth != 7 || cfg.Store.Dir != "/from/yaml" {
 		t.Fatalf("yaml = %+v", cfg)
 	}
 
@@ -51,8 +51,8 @@ func TestConfigPrecedence(t *testing.T) {
 	if cfg.Scan.Depth != 3 {
 		t.Fatalf("env did not override yaml depth: %d", cfg.Scan.Depth)
 	}
-	if cfg.Scan.DataDir != "/from/yaml" {
-		t.Fatalf("unset env key lost the yaml value: %q", cfg.Scan.DataDir)
+	if cfg.Store.Dir != "/from/yaml" {
+		t.Fatalf("unset env key lost the yaml value: %q", cfg.Store.Dir)
 	}
 }
 

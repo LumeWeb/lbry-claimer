@@ -5,9 +5,13 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/lbryio/lbcd/claimtrie"
@@ -18,6 +22,7 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/index"
 	"go.lumeweb.com/lbry-claimer/internal/scan"
 	"go.lumeweb.com/lbry-claimer/internal/source"
+	"go.lumeweb.com/lbry-claimer/internal/targets"
 	"go.lumeweb.com/lbry-claimer/internal/trie"
 	"go.uber.org/zap"
 )
@@ -76,6 +81,12 @@ type Runner struct {
 	// against; a nil cp means a cold start with no coverage to reconcile.
 	winners map[string]trie.Winner
 	cp      *trie.Checkpoint
+	// targets are the declared shipping destinations, built once at start and
+	// set up before the loop; each keeps its ledger outside the store.
+	targets []targets.Target
+	// ledgers caches one open ledger per target so a long run parses each
+	// shipped history once instead of once per range.
+	ledgers map[string]*targets.FileLedger
 }
 
 func New(cfg *config.Config, log *zap.Logger, src source.BlockSource) *Runner {
@@ -109,7 +120,7 @@ func (r *Runner) address() string {
 // Run blocks until ctx is cancelled. It returns nil on a clean stop and an
 // error only when the loop itself failed.
 func (r *Runner) Run(ctx context.Context) error {
-	ranges, err := scan.VerifiedRanges(r.cfg.Scan.DataDir)
+	ranges, err := scan.VerifiedRanges(r.cfg.Store.Dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read output directory: %w", err)
 	}
@@ -123,9 +134,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if len(ranges) > 0 {
 		var err error
 		if r.cfg.Scan.Floor >= 0 {
-			_, err = scan.VerifyChainFloor(r.cfg.Scan.DataDir, r.cfg.Scan.Floor)
+			_, err = scan.VerifyChainFloor(r.cfg.Store.Dir, r.cfg.Scan.Floor)
 		} else {
-			_, err = scan.VerifyChain(r.cfg.Scan.DataDir)
+			_, err = scan.VerifyChain(r.cfg.Store.Dir)
 		}
 		if err != nil {
 			return fmt.Errorf("existing output is not a chain: %w", err)
@@ -206,11 +217,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.reconcileURIShards(ranges); err != nil {
 		return err
 	}
+	if err := r.openTargets(ctx); err != nil {
+		return err
+	}
+	if err := r.reshipPending(ctx, ranges); err != nil {
+		return err
+	}
 	r.log.Info("daemon started",
 		zap.String("source", r.cfg.Source.Type),
 		zap.String("address", r.address()),
 		zap.Int64("next_height", next),
-		zap.String("data_dir", r.cfg.Scan.DataDir),
+		zap.String("store_dir", r.cfg.Store.Dir),
 		zap.Duration("poll", time.Duration(r.cfg.Scan.Poll)*time.Second),
 		zap.Int64("trie_height", int64(r.ct.Height())),
 	)
@@ -283,7 +300,7 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 // far. The whole index is rewritten after each range; incremental updates are
 // deferred until a measurement demands them.
 func (r *Runner) writeIndex() error {
-	dir := index.Dir(r.cfg.Scan.DataDir)
+	dir := index.Dir(r.cfg.Store.Dir)
 	m, err := index.Build(dir, r.events)
 	if err != nil {
 		return fmt.Errorf("write index: %w", err)
@@ -331,7 +348,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		r.ext.Rollback()
 		return err
 	}
-	dir := scan.RangeDir(r.cfg.Scan.DataDir, from, to)
+	dir := scan.RangeDir(r.cfg.Store.Dir, from, to)
 	m, err := scan.Write(dir, res)
 	if err != nil {
 		r.ext.Rollback()
@@ -369,7 +386,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	// already consumed from the extractor. The checkpoint stays stale, so the
 	// next start sees the height and hash mismatch and rebuilds from verified
 	// coverage.
-	cpPath := trie.CheckpointPath(trie.Dir(r.cfg.Scan.DataDir))
+	cpPath := trie.CheckpointPath(trie.Dir(r.cfg.Store.Dir))
 	for _, chgs := range pending {
 		if err := trie.Apply(r.ct, chgs); err != nil {
 			return fmt.Errorf("%w: apply trie changes: %w", errTrieCommit, err)
@@ -466,6 +483,12 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	if _, err := r.writeURIShards(m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write uri shards: %w", errTrieCommit, err)
 	}
+	// Shipping reads only what is durable above. A target's ledger keeps its
+	// progress outside the store, and a failure here is fatal like the rest of
+	// the commit window: the range is committed either way.
+	if err := r.shipRange(ctx, from, to, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: ship range: %w", errTrieCommit, err)
+	}
 
 	*next = m.To + 1
 	return nil
@@ -521,7 +544,7 @@ func (r *Runner) startHeight(ctx context.Context, ranges []scan.Range) (int64, e
 // recovers without a wipe. Winners are only as complete as the coverage: a
 // floored archive's trie starts at its floor, like its event log.
 func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	cpPath := trie.CheckpointPath(dir)
 
 	if len(ranges) == 0 {
@@ -655,7 +678,7 @@ func (r *Runner) reconcileWinners(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	winners, m, err := trie.LoadWinners(dir)
 	if err == nil && m.Height == r.cp.Height && m.TrieHeight == r.cp.TrieHeight && m.TipHash == r.cp.Hash {
 		r.winners = winners
@@ -729,7 +752,7 @@ func (r *Runner) refreshWinners(pending [][]change.Change) error {
 // checkpoint state. Callers sit at a durability boundary: after a range's
 // checkpoint is saved, or after a reconcile rebuilt the view from coverage.
 func (r *Runner) writeWinners(height int64, tipHash string) (*trie.WinnersManifest, error) {
-	m, err := trie.WriteWinners(trie.Dir(r.cfg.Scan.DataDir), r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteWinners(trie.Dir(r.cfg.Store.Dir), r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write winners: %w", err)
 	}
@@ -747,7 +770,7 @@ func (r *Runner) reconcileWinnersShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.WinnersShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -763,7 +786,7 @@ func (r *Runner) reconcileWinnersShards(ranges []scan.Range) error {
 // checkpoint is saved, or after a reconcile rebuilt the shards from the winner
 // map.
 func (r *Runner) writeWinnersShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := trie.WriteWinnersShards(trie.Dir(r.cfg.Scan.DataDir), r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteWinnersShards(trie.Dir(r.cfg.Store.Dir), r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write winners shards: %w", err)
 	}
@@ -781,7 +804,7 @@ func (r *Runner) reconcileEntities(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.EntitiesBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -796,7 +819,7 @@ func (r *Runner) reconcileEntities(ranges []scan.Range) error {
 // checkpoint state. Callers sit at a durability boundary: after a range's
 // checkpoint is saved, or after a reconcile rebuilt the view from coverage.
 func (r *Runner) writeEntities(height int64, tipHash string) (*trie.EntitiesManifest, error) {
-	m, err := trie.WriteEntities(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteEntities(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write entities: %w", err)
 	}
@@ -814,7 +837,7 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.EntityShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -829,7 +852,7 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 // checkpoint state. Callers sit at a durability boundary: after a range's
 // checkpoint is saved, or after a reconcile rebuilt the shards from coverage.
 func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := trie.WriteEntityShards(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteEntityShards(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write entity shards: %w", err)
 	}
@@ -842,7 +865,7 @@ func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.ShardMan
 // commit window uses this; the reconcile paths write the views separately
 // because they run once at start.
 func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesManifest, *trie.ShardManifest, error) {
-	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Scan.DataDir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("write entity views: %w", err)
 	}
@@ -861,7 +884,7 @@ func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.ContentShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -878,7 +901,7 @@ func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 // coverage. Only the slots the set marks dirty are re-committed; the rest keep
 // the files already on disk.
 func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.contentShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.contentShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write content shards: %w", err)
 	}
@@ -897,7 +920,7 @@ func (r *Runner) reconcileTokenShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.TokenShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -919,7 +942,7 @@ func (r *Runner) reconcileChannelShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.ChannelShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -937,7 +960,7 @@ func (r *Runner) reconcileNameShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.NameShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -954,7 +977,7 @@ func (r *Runner) reconcileNameShards(ranges []scan.Range) error {
 // coverage. Only the slots the set marks dirty are re-committed; the rest keep
 // the files already on disk.
 func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.tokenShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.tokenShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write token shards: %w", err)
 	}
@@ -968,7 +991,7 @@ func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.ShardMani
 // coverage. Only the slots the set marks dirty are re-committed; the rest keep
 // the files already on disk.
 func (r *Runner) writeChannelShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.channelShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.channelShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write channel shards: %w", err)
 	}
@@ -982,7 +1005,7 @@ func (r *Runner) writeChannelShards(height int64, tipHash string) (*trie.ShardMa
 // is position-global, so the commit re-packs the directory and skips only chunk files
 // whose bytes are unchanged.
 func (r *Runner) writeNameShards(height int64, tipHash string) (*trie.NameShardsManifest, error) {
-	m, err := r.nameShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.nameShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write name shards: %w", err)
 	}
@@ -997,7 +1020,7 @@ func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
-	dir := trie.Dir(r.cfg.Scan.DataDir)
+	dir := trie.Dir(r.cfg.Store.Dir)
 	if trie.UriShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
@@ -1013,10 +1036,209 @@ func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
 // checkpoint saved, or after a reconcile committed the seeded coverage. Only the slots
 // the set marks dirty are re-committed; the rest keep the files already on disk.
 func (r *Runner) writeURIShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.uriShards.Write(trie.Dir(r.cfg.Scan.DataDir), height, int64(r.ct.Height()), tipHash)
+	m, err := r.uriShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write uri shards: %w", err)
 	}
 	r.log.Info("uri shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
+}
+
+// BuildTargets builds the declared shipping targets from config. A type the
+// config already rejected never reaches here; the default arm keeps that true.
+func BuildTargets(cfg *config.Config) ([]targets.Target, error) {
+	out := make([]targets.Target, 0, len(cfg.Targets))
+	for i, tc := range cfg.Targets {
+		name := tc.TargetName(i)
+		switch tc.Type {
+		case "dir":
+			out = append(out, targets.NewDir(name, cfg.Store.Dir, tc.Dir))
+		case "http":
+			out = append(out, targets.NewHTTP(name, cfg.Store.Dir, tc.Dir, tc.Addr))
+		default:
+			return nil, fmt.Errorf("targets[%d]: unsupported type %q", i, tc.Type)
+		}
+	}
+	return out, nil
+}
+
+// openTargets builds the declared targets, runs their setup before the loop
+// starts, and starts any server a target wraps. A target that cannot be
+// configured ends the run here rather than mid-scan.
+func (r *Runner) openTargets(ctx context.Context) error {
+	built, err := BuildTargets(r.cfg)
+	if err != nil {
+		return err
+	}
+	r.targets = built
+	r.ledgers = make(map[string]*targets.FileLedger)
+	for _, t := range r.targets {
+		if err := t.Setup(ctx, targets.Stdio()); err != nil {
+			return fmt.Errorf("configure target %s: %w", t.Name(), err)
+		}
+		if srv, ok := t.(interface{ Serve(context.Context) error }); ok {
+			name := t.Name()
+			go func() {
+				if err := srv.Serve(ctx); err != nil {
+					r.log.Error("target server stopped", zap.String("target", name), zap.Error(err))
+				}
+			}()
+		}
+	}
+	return nil
+}
+
+// shipRange ships one committed range to every declared target. It reads only
+// files past the commit window; each target's ledger lives outside the store.
+func (r *Runner) shipRange(ctx context.Context, from, to int64, tipHash string) error {
+	if len(r.targets) == 0 {
+		return nil
+	}
+	dir := scan.RangeDir(r.cfg.Store.Dir, from, to)
+	batch, err := r.buildBatch(dir, from, to, tipHash)
+	if err != nil {
+		return err
+	}
+	return r.shipBatch(ctx, batch)
+}
+
+// reshipPending ships every verified range a target's ledger has not recorded.
+// A ship failure is fatal to the run, so without this pass a destination would
+// keep a gap forever after a restart; the store stays the source of truth and
+// the ledger only records what arrived.
+func (r *Runner) reshipPending(ctx context.Context, ranges []scan.Range) error {
+	if len(r.targets) == 0 || len(ranges) == 0 {
+		return nil
+	}
+	for _, t := range r.targets {
+		ledger, err := r.ledgerFor(t.Name())
+		if err != nil {
+			return fmt.Errorf("open ledger %s: %w", t.Name(), err)
+		}
+		for _, rng := range ranges {
+			// The batch digest depends only on manifest.json, so check the
+			// ledger before hashing every file: a restart with everything
+			// shipped must not re-read the whole store per target.
+			digest, err := manifestDigest(rng.Dir)
+			if err != nil {
+				return err
+			}
+			if ledger.Shipped(digest) {
+				continue
+			}
+			batch, err := r.buildBatch(rng.Dir, rng.From, rng.To, rng.Manifest.TipHash)
+			if err != nil {
+				return err
+			}
+			objects, err := t.Plan(batch)
+			if err != nil {
+				return fmt.Errorf("plan %s: %w", t.Name(), err)
+			}
+			if err := t.Ship(ctx, batch, objects, ledger); err != nil {
+				return fmt.Errorf("ship %s: %w", t.Name(), err)
+			}
+			r.log.Info("range reshipped", zap.String("target", t.Name()), zap.Int64("to", rng.To))
+		}
+	}
+	return nil
+}
+
+// buildBatch lists one range directory as logical artifacts, named relative to
+// a cleaned store dir so an uncleaned configuration cannot nest the mirror.
+func (r *Runner) buildBatch(dir string, from, to int64, tipHash string) (targets.Batch, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return targets.Batch{}, fmt.Errorf("read range directory: %w", err)
+	}
+	cleanStore := filepath.Clean(r.cfg.Store.Dir)
+	arts := make([]targets.Artifact, 0, len(entries))
+	var manifestDigest string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		digest, size, err := digestFile(path)
+		if err != nil {
+			return targets.Batch{}, fmt.Errorf("digest %s: %w", e.Name(), err)
+		}
+		rel, err := filepath.Rel(cleanStore, path)
+		if err != nil {
+			return targets.Batch{}, fmt.Errorf("relative path %s: %w", e.Name(), err)
+		}
+		kind := rangeArtifactKind(e.Name())
+		if kind == targets.KindRangeManifest {
+			manifestDigest = digest
+		}
+		arts = append(arts, targets.Artifact{Kind: kind, RelPath: rel, Digest: digest, Size: size})
+	}
+	return targets.Batch{Height: from, To: to, TipHash: tipHash, Digest: manifestDigest, Artifacts: arts}, nil
+}
+
+// shipBatch plans and ships one batch to every target, recording the digest on
+// success through each target's ledger.
+func (r *Runner) shipBatch(ctx context.Context, batch targets.Batch) error {
+	for _, t := range r.targets {
+		ledger, err := r.ledgerFor(t.Name())
+		if err != nil {
+			return fmt.Errorf("open ledger %s: %w", t.Name(), err)
+		}
+		objects, err := t.Plan(batch)
+		if err != nil {
+			return fmt.Errorf("plan %s: %w", t.Name(), err)
+		}
+		if err := t.Ship(ctx, batch, objects, ledger); err != nil {
+			return fmt.Errorf("ship %s: %w", t.Name(), err)
+		}
+		r.log.Info("range shipped", zap.String("target", t.Name()), zap.Int64("to", batch.To))
+	}
+	return nil
+}
+
+// ledgerFor returns the cached ledger for one target, opening it on first use.
+func (r *Runner) ledgerFor(name string) (*targets.FileLedger, error) {
+	if l, ok := r.ledgers[name]; ok {
+		return l, nil
+	}
+	l, err := targets.OpenLedger(filepath.Join(r.cfg.StateDir(), name, "shipped.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	if r.ledgers == nil {
+		r.ledgers = make(map[string]*targets.FileLedger)
+	}
+	r.ledgers[name] = l
+	return l, nil
+}
+
+// manifestDigest returns the sha256 hex digest of one range's manifest.json.
+func manifestDigest(dir string) (string, error) {
+	digest, _, err := digestFile(scan.RangeManifestPath(dir))
+	if err != nil {
+		return "", fmt.Errorf("digest manifest: %w", err)
+	}
+	return digest, nil
+}
+
+// rangeArtifactKind names the class of a file inside a range directory.
+func rangeArtifactKind(name string) targets.ArtifactKind {
+	if scan.IsRangeManifest(name) {
+		return targets.KindRangeManifest
+	}
+	return targets.KindRangeFile
+}
+
+// digestFile returns the sha256 hex digest and size of one file.
+func digestFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), size, nil
 }
