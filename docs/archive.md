@@ -257,7 +257,10 @@ chunks=4 walk=[3] prefix=¿no-sabes
 ```
 
 The mixed-case prefix lands in chunk three and returns the name as stored, with
-case preserved.
+case preserved. Python folds case with a full lowercase mapping, which agrees
+with the writer's simple mapping on every character except a few whose lowercase
+expands to two code points; the script refuses a prefix containing one, and a
+boundary containing one could still be ordered differently from the writer's.
 
 ## Content kinds, including torrent hashes
 
