@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/KimMachineGun/automemlimit/memlimit"
 	"github.com/urfave/cli/v3"
 	"go.lumeweb.com/lbry-claimer/internal/config"
 	"go.lumeweb.com/lbry-claimer/internal/daemon"
@@ -33,6 +34,13 @@ const exitUsage = 2
 const appName = "lbry-claimer"
 
 func main() {
+	// The daemon's live heap grows with verified coverage on long runs. Cap the
+	// runtime below the ceiling the environment grants — the cgroup limit when
+	// there is one, total system memory otherwise — so reclamation happens while
+	// memory is still reclaimable rather than at the edge of physical memory.
+	if _, err := setMemoryCeiling(memlimit.ApplyFallback(memlimit.FromCgroup, memlimit.FromSystem)); err != nil {
+		fmt.Fprintln(os.Stderr, appName+": memory ceiling unavailable: "+err.Error())
+	}
 	os.Exit(runMain(os.Args[1:]))
 }
 
@@ -44,6 +52,25 @@ func main() {
 // the process itself with status 3, so the name check catches it first and
 // reports it as exit 2.
 func runMain(args []string) int { return runMainWriters(args, os.Stdout, os.Stderr) }
+
+// The ceiling ratio leaves room for memory the runtime does not count as heap,
+// such as the trie database caches; the minimum keeps tiny ceilings from
+// starving the collector.
+const (
+	memoryCeilingRatio = 0.8
+	minMemoryCeiling   = int64(512) << 20
+)
+
+// setMemoryCeiling applies the ratio to the provider's ceiling and returns the
+// resulting limit. The provider chain is caller-chosen so tests can pin each
+// branch without touching the real environment.
+func setMemoryCeiling(provider memlimit.Provider) (int64, error) {
+	return memlimit.Set(
+		memlimit.WithRatio(memoryCeilingRatio),
+		memlimit.WithMin(minMemoryCeiling),
+		memlimit.WithProvider(provider),
+	)
+}
 
 // runMainWriters is runMain with the output streams supplied, so tests can
 // capture what a command prints instead of only its exit code.

@@ -37,9 +37,14 @@ type Runner struct {
 	log  *zap.Logger
 	src  source.BlockSource
 	scan *scan.Scanner
-	// events is every verified event seen so far, accumulated for the index.
-	// The seeded range events and each new range's events are appended here.
+	// events is the verified coverage below next, held for the index rewrite.
+	// It carries no raw values: content rows are derived per range from
+	// values.bin at seed and view time.
 	events []chain.Event
+	// written holds the ranges committed during this run. A failed attempt can
+	// consume spend state for claims those ranges created, and they exist on
+	// disk but not in the startup range list, so reseeding must include them.
+	written []scan.Range
 	// contentShards accumulates the decoded pointer rows per slot over every
 	// verified event: startup seeds it from the coverage and each range adds only
 	// that range's rows, so a checkpoint commits only the slots those rows touch
@@ -149,39 +154,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The reader-facing views are seeded inside seed() from the same read that
+	// builds spend state, so every verified range is parsed once per start.
+	r.contentShards = trie.NewContentShardSet()
+	r.tokenShards = trie.NewTokenShardSet()
+	r.channelShards = trie.NewChannelShardSet()
+	r.nameShards = trie.NewNameShardSet()
+	r.uriShards = trie.NewUriShardSet()
+	r.channelKeys = make(map[string][]trie.ChannelKey)
 	if err := r.seed(ranges, next); err != nil {
 		return err
 	}
-	// Decode the seeded coverage's pointer rows once into the slot set, before the
-	// reconcile group: the content shards rewrite below then commits from it, and
-	// every later step adds only its own range's rows.
-	r.contentShards = trie.NewContentShardSet()
-	r.contentShards.Add(trie.ContentRowsFrom(r.events))
-	// The token view indexes the words and tags claims carry, so it seeds from
-	// the same verified events: its slot set starts from the whole coverage here,
-	// and every later step adds only its own range's rows.
-	r.tokenShards = trie.NewTokenShardSet()
-	r.tokenShards.Add(trie.TokenRowsFrom(r.events))
-	// The channel directory indexes items by the channel claim ID their signed
-	// envelopes carry, so it seeds from the same verified events. Pre-envelope-era
-	// values name no channel; they contribute no rows here. Certificate keys are
-	// gathered the same way, so a cold restart verifies items against certificates
-	// claimed in any earlier range.
-	r.channelShards = trie.NewChannelShardSet()
-	r.channelKeys = trie.ChannelKeysFrom(r.events)
-	seedRows, _ := trie.ChannelRowsFrom(r.events, r.channelKeys)
-	r.channelShards.Add(seedRows)
-	// The name directory indexes every claim under its name, so it seeds from the
-	// same verified events: its row set starts from the whole coverage here, and
-	// every later step adds only its own range's rows. Naming events carry their
-	// name in the claim itself, so every era contributes rows.
-	r.nameShards = trie.NewNameShardSet()
-	r.nameShards.Add(trie.NameRowsFrom(r.events))
-	// The uri view indexes claims that carry a source url, so it seeds from the
-	// same verified events: its row set starts from the whole coverage here and every
-	// later step adds only its own range's rows.
-	r.uriShards = trie.NewUriShardSet()
-	r.uriShards.Add(trie.URIRowsFrom(r.events))
 	// Register the close before openTrie: a failure inside openTrie can leave
 	// an opened claim trie behind, and without the defer its repositories stay
 	// held.
@@ -256,10 +239,20 @@ func (r *Runner) Run(ctx context.Context) error {
 			// height on the next tick.
 			r.log.Error("scan range failed", zap.Int64("height", next), zap.Error(err))
 			// The failed attempt may have consumed spend state for claims from
-			// before the range; re-seed so the retry starts from the same state
-			// the first attempt did. Replay is idempotent, and r.events holds
-			// exactly the verified coverage below next.
-			r.scan.Seed(r.events)
+			// before the range; re-seed from verified coverage on disk so the
+			// retry starts from the same state the first attempt did. Replay is
+			// idempotent.
+			for _, rg := range append(ranges, r.written...) {
+				if rg.To >= next {
+					continue
+				}
+				ev, err := scan.ReadEvents(rg.Dir)
+				if err != nil {
+					r.log.Error("reseed failed", zap.String("dir", rg.Dir), zap.Error(err))
+					return err
+				}
+				r.scan.Seed(ev)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -271,12 +264,14 @@ func (r *Runner) Run(ctx context.Context) error {
 }
 
 // seed replays the events of every verified range below next into the spend
-// index, so a spend of a claim created earlier still resolves.
+// index, so a spend of a claim created earlier still resolves. Each range is
+// replayed from its own file and released; only the value-free coverage the
+// index rewrite needs is retained.
 func (r *Runner) seed(ranges []scan.Range, next int64) error {
 	if next <= 1 || len(ranges) == 0 {
 		return nil
 	}
-	var events []chain.Event
+	total := 0
 	for _, rg := range ranges {
 		if rg.To >= next {
 			continue
@@ -285,17 +280,29 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 		if err != nil {
 			return fmt.Errorf("seed %s: %w", rg.Dir, err)
 		}
-		// The content view derives from raw claim values, which event rows do
-		// not carry; refill them from each range's values.bin so a restart still
-		// sees the whole coverage. A pre-values range fills nothing.
+		// Values are refilled per range for the views and dropped with this
+		// slice, so no coverage-sized value copy lives in memory. Channel keys
+		// gather as each range seeds: an item verifies against a certificate
+		// published at or before its height, so ranges in log order see every
+		// key their items can use.
 		if err := scan.FillEventValues(rg.Dir, ev); err != nil {
 			return fmt.Errorf("seed values %s: %w", rg.Dir, err)
 		}
-		events = append(events, ev...)
+		r.scan.Seed(ev)
+		trie.MergeChannelKeys(r.channelKeys, trie.ChannelKeysFrom(ev))
+		r.contentShards.Add(trie.ContentRowsFrom(ev))
+		r.tokenShards.Add(trie.TokenRowsFrom(ev))
+		seedRows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
+		r.channelShards.Add(seedRows)
+		r.nameShards.Add(trie.NameRowsFrom(ev))
+		r.uriShards.Add(trie.URIRowsFrom(ev))
+		for i := range ev {
+			ev[i].Value = nil
+		}
+		r.events = append(r.events, ev...)
+		total += len(ev)
 	}
-	r.scan.Seed(events)
-	r.events = append(r.events, events...)
-	r.log.Info("seeded spend state", zap.Int("events", len(events)), zap.Int64("before_height", next))
+	r.log.Info("seeded spend state", zap.Int("events", total), zap.Int64("before_height", next))
 	return r.writeIndex()
 }
 
@@ -374,10 +381,12 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		r.log.Info("range verified", zap.String("dir", dir), zap.String("event_root", m.EventRoot))
 	}
 	r.events = append(r.events, res.Events...)
+	r.written = append(r.written, scan.Range{From: m.From, To: m.To, Dir: dir})
 	if err := r.writeIndex(); err != nil {
 		// The range is already on disk. Drop the unindexed events so a retry
 		// of the same height does not duplicate them in the next build.
 		r.events = r.events[:len(r.events)-len(res.Events)]
+		r.written = r.written[:len(r.written)-1]
 		r.ext.Rollback()
 		return err
 	}
@@ -398,12 +407,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 			return fmt.Errorf("%w: append trie block: %w", errTrieCommit, err)
 		}
 	}
-	if err := trie.SaveCheckpoint(cpPath, trie.Checkpoint{
-		Height:     m.To,
-		TrieHeight: int64(r.ct.Height()),
-		Hash:       res.TipHash(),
-		UTXOs:      r.ext.ExportUTXOs(),
-	}); err != nil {
+	if err := trie.SaveCheckpointUTXOs(cpPath, m.To, int64(r.ct.Height()), res.TipHash(), r.ext.UnspentUTXOs()); err != nil {
 		return fmt.Errorf("%w: save trie checkpoint: %w", errTrieCommit, err)
 	}
 
@@ -656,18 +660,22 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 		Height:     last,
 		TrieHeight: int64(ct.Height()),
 		Hash:       lastHash,
-		UTXOs:      ext.ExportUTXOs(),
+		UTXOs:      ext.UnspentUTXOs(),
 	}
-	if err := trie.SaveCheckpoint(cpPath, newCp); err != nil {
+	if err := trie.SaveCheckpointUTXOs(cpPath, newCp.Height, newCp.TrieHeight, newCp.Hash, newCp.UTXOs); err != nil {
 		return fmt.Errorf("save rebuilt checkpoint: %w", err)
 	}
+	// The in-memory checkpoint keeps no UTXO copy: the set lives in the
+	// extractor that takes ownership below, and bounds checks read height and
+	// hash only.
+	newCp.UTXOs = nil
 	r.cp = &newCp
 	// The rebuild extractor suppressed undo records to bound memory during
 	// replay. Scanning needs them: a failed range rolls back so the retry starts
 	// from the state the attempt began with. Swap in a recording extractor
 	// holding the same unspent set.
 	r.ext = trie.NewExtractor()
-	r.ext.LoadUTXOs(ext.ExportUTXOs())
+	r.ext.AdoptUTXOs(ext.UnspentUTXOs())
 	r.log.Info("claimtrie rebuilt",
 		zap.Int64("from", ranges[0].From),
 		zap.Int64("to", last),

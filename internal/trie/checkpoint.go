@@ -48,7 +48,27 @@ func (e *Extractor) LoadUTXOs(m map[wire.OutPoint][]byte) {
 
 // SaveCheckpoint writes the checkpoint atomically: a temp file in the same
 // directory, then a rename, so a crash never leaves a half-written checkpoint.
+// SaveCheckpoint writes cp atomically. The UTXO map is encoded straight from
+// the caller's map; nothing here copies it.
 func SaveCheckpoint(path string, cp Checkpoint) error {
+	return writeCheckpointFile(path, cp)
+}
+
+// SaveCheckpointUTXOs writes a checkpoint whose unspent set is encoded from the
+// source map without copying it, for callers that hold the set exclusively.
+func SaveCheckpointUTXOs(path string, height, trieHeight int64, hash string, utxos map[wire.OutPoint][]byte) error {
+	return writeCheckpointFile(path, Checkpoint{Height: height, TrieHeight: trieHeight, Hash: hash, UTXOs: utxos})
+}
+
+// unspent returns the extractor's unspent set for read-only use, such as
+// encoding a checkpoint without copying every script.
+func (e *Extractor) UnspentUTXOs() map[wire.OutPoint][]byte { return e.utxos }
+
+// adoptUTXOs takes ownership of m without copying it. The caller must keep m
+// exclusively; the extractor mutates its set during scanning.
+func (e *Extractor) AdoptUTXOs(m map[wire.OutPoint][]byte) { e.utxos = m }
+
+func writeCheckpointFile(path string, cp Checkpoint) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
