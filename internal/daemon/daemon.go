@@ -41,6 +41,10 @@ type Runner struct {
 	// It carries no raw values: content rows are derived per range from
 	// values.bin at seed and view time.
 	events []chain.Event
+	// written holds the ranges committed during this run. A failed attempt can
+	// consume spend state for claims those ranges created, and they exist on
+	// disk but not in the startup range list, so reseeding must include them.
+	written []scan.Range
 	// contentShards accumulates the decoded pointer rows per slot over every
 	// verified event: startup seeds it from the coverage and each range adds only
 	// that range's rows, so a checkpoint commits only the slots those rows touch
@@ -261,7 +265,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			// before the range; re-seed from verified coverage on disk so the
 			// retry starts from the same state the first attempt did. Replay is
 			// idempotent.
-			for _, rg := range ranges {
+			for _, rg := range append(ranges, r.written...) {
 				if rg.To >= next {
 					continue
 				}
@@ -382,10 +386,12 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		r.log.Info("range verified", zap.String("dir", dir), zap.String("event_root", m.EventRoot))
 	}
 	r.events = append(r.events, res.Events...)
+	r.written = append(r.written, scan.Range{From: m.From, To: m.To, Dir: dir})
 	if err := r.writeIndex(); err != nil {
 		// The range is already on disk. Drop the unindexed events so a retry
 		// of the same height does not duplicate them in the next build.
 		r.events = r.events[:len(r.events)-len(res.Events)]
+		r.written = r.written[:len(r.written)-1]
 		r.ext.Rollback()
 		return err
 	}
