@@ -154,39 +154,16 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := r.seed(ranges, next); err != nil {
-		return err
-	}
-	// Seed the reader-facing views range by range from verified coverage on disk.
-	// Values are refilled per range from values.bin and dropped with that range's
-	// slice, so no coverage-sized value copy lives in memory. Channel keys are
-	// gathered as each range seeds: an item verifies against a certificate
-	// published at or before its height, so ranges in log order see every key
-	// their items can use.
+	// The reader-facing views are seeded inside seed() from the same read that
+	// builds spend state, so every verified range is parsed once per start.
 	r.contentShards = trie.NewContentShardSet()
 	r.tokenShards = trie.NewTokenShardSet()
 	r.channelShards = trie.NewChannelShardSet()
 	r.nameShards = trie.NewNameShardSet()
 	r.uriShards = trie.NewUriShardSet()
 	r.channelKeys = make(map[string][]trie.ChannelKey)
-	for _, rg := range ranges {
-		if rg.To >= next {
-			continue
-		}
-		ev, err := scan.ReadEvents(rg.Dir)
-		if err != nil {
-			return fmt.Errorf("seed views %s: %w", rg.Dir, err)
-		}
-		if err := scan.FillEventValues(rg.Dir, ev); err != nil {
-			return fmt.Errorf("seed view values %s: %w", rg.Dir, err)
-		}
-		trie.MergeChannelKeys(r.channelKeys, trie.ChannelKeysFrom(ev))
-		r.contentShards.Add(trie.ContentRowsFrom(ev))
-		r.tokenShards.Add(trie.TokenRowsFrom(ev))
-		seedRows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
-		r.channelShards.Add(seedRows)
-		r.nameShards.Add(trie.NameRowsFrom(ev))
-		r.uriShards.Add(trie.URIRowsFrom(ev))
+	if err := r.seed(ranges, next); err != nil {
+		return err
 	}
 	// Register the close before openTrie: a failure inside openTrie can leave
 	// an opened claim trie behind, and without the defer its repositories stay
@@ -303,7 +280,25 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 		if err != nil {
 			return fmt.Errorf("seed %s: %w", rg.Dir, err)
 		}
+		// Values are refilled per range for the views and dropped with this
+		// slice, so no coverage-sized value copy lives in memory. Channel keys
+		// gather as each range seeds: an item verifies against a certificate
+		// published at or before its height, so ranges in log order see every
+		// key their items can use.
+		if err := scan.FillEventValues(rg.Dir, ev); err != nil {
+			return fmt.Errorf("seed values %s: %w", rg.Dir, err)
+		}
 		r.scan.Seed(ev)
+		trie.MergeChannelKeys(r.channelKeys, trie.ChannelKeysFrom(ev))
+		r.contentShards.Add(trie.ContentRowsFrom(ev))
+		r.tokenShards.Add(trie.TokenRowsFrom(ev))
+		seedRows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
+		r.channelShards.Add(seedRows)
+		r.nameShards.Add(trie.NameRowsFrom(ev))
+		r.uriShards.Add(trie.URIRowsFrom(ev))
+		for i := range ev {
+			ev[i].Value = nil
+		}
 		r.events = append(r.events, ev...)
 		total += len(ev)
 	}
