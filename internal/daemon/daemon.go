@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/lbryio/lbcd/claimtrie"
@@ -44,7 +45,8 @@ type Runner struct {
 	// written holds the ranges committed during this run. A failed attempt can
 	// consume spend state for claims those ranges created, and they exist on
 	// disk but not in the startup range list, so reseeding must include them.
-	written []scan.Range
+	written     []scan.Range
+	lastTipHash string
 	// contentShards accumulates the decoded pointer rows per slot over every
 	// verified event: startup seeds it from the coverage and each range adds only
 	// that range's rows, so a checkpoint commits only the slots those rows touch
@@ -331,7 +333,12 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		return fmt.Errorf("tip height: %w", err)
 	}
 	if *next > tip {
-		return nil
+		// Caught up means the read-facing view state is current, so publish it as
+		// one snapshot batch. Per-window byte shipping was rejected by measurement:
+		// a 1000-block window dirties about 5.8 GiB of shard slots and index files,
+		// which a copy driver would pay per range. A snapshot is published once the
+		// chain is caught up, and an unchanged snapshot is skipped by its digest.
+		return r.publishViewSnapshot(ctx, int64(r.ct.Height()))
 	}
 	from := *next
 	to := from + r.cfg.Scan.Depth - 1
@@ -496,6 +503,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 	if err := r.shipRange(ctx, from, to, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: ship range: %w", errTrieCommit, err)
 	}
+	r.lastTipHash = res.TipHash()
 
 	*next = m.To + 1
 	return nil
@@ -1116,6 +1124,121 @@ func (r *Runner) shipRange(ctx context.Context, from, to int64, tipHash string) 
 		return err
 	}
 	return r.shipBatch(ctx, batch)
+}
+
+// viewSnapshotBatch lists the read-facing view state as logical artifacts: every
+// sharded projection file with its manifest, plus the index files. Monolithic view
+// files stay out -- a reader verifies slots against manifests, never whole views.
+// The batch digest covers every artifact digest in path order, so an unchanged
+// snapshot is skipped by the ledger instead of re-shipping identical bytes.
+func (r *Runner) viewSnapshotBatch(height int64) (targets.Batch, error) {
+	store := filepath.Clean(r.cfg.Store.Dir)
+	trieDir := trie.Dir(store)
+	var arts []targets.Artifact
+	addFile := func(kind targets.ArtifactKind, path string) error {
+		digest, size, err := digestFile(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(store, path)
+		if err != nil {
+			return err
+		}
+		arts = append(arts, targets.Artifact{Kind: kind, RelPath: rel, Digest: digest, Size: size})
+		return nil
+	}
+	addDir := func(kind targets.ArtifactKind, dir string) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("read view directory %s: %w", dir, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if err := addFile(kind, filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	views := []struct {
+		dir      string
+		manifest string
+	}{
+		{trie.WinnersShardsDir(trieDir), trie.WinnersShardsManifestPath(trieDir)},
+		{trie.EntityShardsDir(trieDir), trie.EntityShardsManifestPath(trieDir)},
+		{trie.ContentShardsDir(trieDir), trie.ContentShardsManifestPath(trieDir)},
+		{trie.TokenShardsDir(trieDir), trie.TokenShardsManifestPath(trieDir)},
+		{trie.ChannelShardsDir(trieDir), trie.ChannelShardsManifestPath(trieDir)},
+		{trie.UriShardsDir(trieDir), trie.UriShardsManifestPath(trieDir)},
+	}
+	for _, v := range views {
+		if _, err := os.Stat(v.manifest); err != nil {
+			continue
+		}
+		if err := addDir(targets.KindShardSlot, v.dir); err != nil {
+			return targets.Batch{}, err
+		}
+		if err := addFile(targets.KindTrieView, v.manifest); err != nil {
+			return targets.Batch{}, err
+		}
+	}
+	// The name directory has no slots: its files are globally sorted chunks.
+	if _, err := os.Stat(trie.NameShardsManifestPath(trieDir)); err == nil {
+		if err := addDir(targets.KindNameChunk, trie.NameShardsDir(trieDir)); err != nil {
+			return targets.Batch{}, err
+		}
+		if err := addFile(targets.KindTrieView, trie.NameShardsManifestPath(trieDir)); err != nil {
+			return targets.Batch{}, err
+		}
+	}
+	if err := addDir(targets.KindIndexView, index.Dir(store)); err != nil {
+		return targets.Batch{}, err
+	}
+	sort.Slice(arts, func(i, j int) bool { return arts[i].RelPath < arts[j].RelPath })
+	h := sha256.New()
+	for _, a := range arts {
+		if _, err := io.WriteString(h, a.RelPath+"\t"+a.Digest+"\n"); err != nil {
+			return targets.Batch{}, err
+		}
+	}
+	return targets.Batch{Height: height, TipHash: r.lastTipHash, Digest: fmt.Sprintf("%x", h.Sum(nil)), Artifacts: arts}, nil
+}
+
+// publishViewSnapshot ships the current view state to every declared target that
+// has not already recorded this snapshot's digest. A ship failure is fatal like
+// the rest of the commit path: the store stays the source of truth and the ledger
+// only records what arrived, so a restart re-publishes from verified coverage.
+func (r *Runner) publishViewSnapshot(ctx context.Context, height int64) error {
+	if len(r.targets) == 0 {
+		return nil
+	}
+	batch, err := r.viewSnapshotBatch(height)
+	if err != nil {
+		return fmt.Errorf("%w: view snapshot: %w", errTrieCommit, err)
+	}
+	for _, t := range r.targets {
+		ledger, err := r.ledgerFor(t.Name())
+		if err != nil {
+			return fmt.Errorf("open ledger %s: %w", t.Name(), err)
+		}
+		if ledger.Shipped(batch.Digest) {
+			continue
+		}
+		objects, err := t.Plan(batch)
+		if err != nil {
+			return fmt.Errorf("plan %s: %w", t.Name(), err)
+		}
+		if err := t.Ship(ctx, batch, objects, ledger); err != nil {
+			return fmt.Errorf("ship %s: %w", t.Name(), err)
+		}
+		r.log.Info("view snapshot shipped", zap.String("target", t.Name()), zap.Int("artifacts", len(batch.Artifacts)))
+	}
+	return nil
 }
 
 // reshipPending ships every verified range a target's ledger has not recorded.
