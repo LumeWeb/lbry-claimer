@@ -406,12 +406,7 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 			return fmt.Errorf("%w: append trie block: %w", errTrieCommit, err)
 		}
 	}
-	if err := trie.SaveCheckpoint(cpPath, trie.Checkpoint{
-		Height:     m.To,
-		TrieHeight: int64(r.ct.Height()),
-		Hash:       res.TipHash(),
-		UTXOs:      r.ext.ExportUTXOs(),
-	}); err != nil {
+	if err := trie.SaveCheckpointUTXOs(cpPath, m.To, int64(r.ct.Height()), res.TipHash(), r.ext.UnspentUTXOs()); err != nil {
 		return fmt.Errorf("%w: save trie checkpoint: %w", errTrieCommit, err)
 	}
 
@@ -664,18 +659,22 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 		Height:     last,
 		TrieHeight: int64(ct.Height()),
 		Hash:       lastHash,
-		UTXOs:      ext.ExportUTXOs(),
+		UTXOs:      ext.UnspentUTXOs(),
 	}
-	if err := trie.SaveCheckpoint(cpPath, newCp); err != nil {
+	if err := trie.SaveCheckpointUTXOs(cpPath, newCp.Height, newCp.TrieHeight, newCp.Hash, newCp.UTXOs); err != nil {
 		return fmt.Errorf("save rebuilt checkpoint: %w", err)
 	}
+	// The in-memory checkpoint keeps no UTXO copy: the set lives in the
+	// extractor that takes ownership below, and bounds checks read height and
+	// hash only.
+	newCp.UTXOs = nil
 	r.cp = &newCp
 	// The rebuild extractor suppressed undo records to bound memory during
 	// replay. Scanning needs them: a failed range rolls back so the retry starts
 	// from the state the attempt began with. Swap in a recording extractor
 	// holding the same unspent set.
 	r.ext = trie.NewExtractor()
-	r.ext.LoadUTXOs(ext.ExportUTXOs())
+	r.ext.AdoptUTXOs(ext.UnspentUTXOs())
 	r.log.Info("claimtrie rebuilt",
 		zap.Int64("from", ranges[0].From),
 		zap.Int64("to", last),

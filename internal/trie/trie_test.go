@@ -1393,3 +1393,46 @@ func TestOpenReportsUnusableStateAsError(t *testing.T) {
 		t.Fatalf("error = %v, want the panic message carried through", err)
 	}
 }
+
+// TestCheckpointStreamedMatchesCopied saves the same unspent set through both
+// checkpoint writers and decodes both files: the streamed writer must produce
+// bytes that reload identically, so the commit path can encode without a copy.
+func TestCheckpointStreamedMatchesCopied(t *testing.T) {
+	op := wire.OutPoint{Hash: chainhash.Hash{4, 5, 6}, Index: 9}
+	ex := NewExtractor()
+	ex.LoadUTXOs(map[wire.OutPoint][]byte{op: []byte("streamed script")})
+	dir := t.TempDir()
+	copiedPath := CheckpointPath(dir + "/copied")
+	if err := SaveCheckpoint(copiedPath, Checkpoint{Height: 7, TrieHeight: 3, Hash: "h", UTXOs: ex.ExportUTXOs()}); err != nil {
+		t.Fatal(err)
+	}
+	streamPath := CheckpointPath(dir + "/streamed")
+	if err := SaveCheckpointUTXOs(streamPath, 7, 3, "h", ex.UnspentUTXOs()); err != nil {
+		t.Fatal(err)
+	}
+	gotCopied, err := LoadCheckpoint(copiedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotStreamed, err := LoadCheckpoint(streamPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCopied.Height != gotStreamed.Height || gotCopied.TrieHeight != gotStreamed.TrieHeight || gotCopied.Hash != gotStreamed.Hash {
+		t.Fatalf("checkpoint fields differ: %+v vs %+v", gotCopied, gotStreamed)
+	}
+	if len(gotStreamed.UTXOs) != 1 || !bytes.Equal(gotStreamed.UTXOs[op], []byte("streamed script")) {
+		t.Fatalf("streamed utxo mismatch: %v", gotStreamed.UTXOs)
+	}
+
+	// AdoptUTXOs must share the caller's map, not copy it: a later change to the
+	// source is visible through the extractor, which is what lets the rebuild
+	// hand its set over without a second copy.
+	src := map[wire.OutPoint][]byte{op: []byte("owned")}
+	adopted := NewExtractor()
+	adopted.AdoptUTXOs(src)
+	src[op] = []byte("mutated")
+	if got := adopted.UnspentUTXOs()[op]; !bytes.Equal(got, []byte("mutated")) {
+		t.Fatalf("AdoptUTXOs copied instead of sharing: %v", got)
+	}
+}
