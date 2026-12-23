@@ -456,6 +456,31 @@ index carries but that shares no claim with the others prints no rows.
   producer rebuilds inconsistent state from verified coverage. A body whose checksum
   disagrees with its header is never trusted.
 
+## Published views over a target
+
+When the daemon catches up to the source tip it publishes one snapshot batch:
+every sharded projection file with its manifest, the name directory chunks, and
+the index files, as logical artifacts (`shard-slot`, `name-chunk`, `trie-view`,
+`index-view`). Monolithic view files -- `winners.jsonl`, `entities.jsonl`,
+`checkpoint.gob` -- are never published: a reader verifies slots against their
+manifests, never whole views. The snapshot digest covers every artifact digest
+in path order, so an unchanged snapshot ships nothing and each target's ledger
+records a digest once.
+
+The publication mode is a measurement, not a preference. One 1000-block window
+dirties 37,325 shard-slot files (2.43 GB) plus index files (3.33 GB); per-window
+byte shipping was rejected because a copy driver would pay that per range. A
+snapshot is published once the chain is caught up, which for an archive is every
+time the scan finishes a pass over the source.
+
+A client reads a published slot over HTTP and verifies it the same way as a
+local one; `docs/examples/fetch_view_slot.sh` does both against a served mirror:
+
+```bash
+docs/examples/fetch_view_slot.sh http://127.0.0.1:8099 <token>
+```
+
+
 ## Reproducing these outputs
 
 Point a scan at the bundled fixture and let it run to the fixture tip, then read the
