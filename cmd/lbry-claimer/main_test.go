@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/KimMachineGun/automemlimit/memlimit"
+
 	"go.lumeweb.com/lbry-claimer/internal/config"
 )
 
@@ -246,5 +248,42 @@ func TestSharedFlagsBeforeSubcommand(t *testing.T) {
 		if code := runMainWriters(args, io.Discard, &err); code != 1 {
 			t.Errorf("runMainWriters(%v) = %d, want 1: %s", args, code, err.String())
 		}
+	}
+}
+
+// TestSetMemoryCeilingBranches pins the ceiling policy against stub providers:
+// the ratio applies to a cgroup limit, the system fallback replaces an
+// unlimited cgroup, and the minimum floors a tiny ceiling. Each case asserts
+// the resulting limit Set reports, not merely that no error occurred.
+func TestSetMemoryCeilingBranches(t *testing.T) {
+	gib := uint64(1) << 30
+	cgroupCeiling := uint64(16) * gib
+	systemCeiling := uint64(8) * gib
+	cases := []struct {
+		name     string
+		provider memlimit.Provider
+		want     int64
+	}{
+		{"cgroup limit", memlimit.Limit(cgroupCeiling), int64(float64(cgroupCeiling) * memoryCeilingRatio)},
+		{
+			"system fallback when cgroup unlimited",
+			memlimit.ApplyFallback(
+				func() (uint64, error) { return 0, memlimit.ErrNoLimit },
+				memlimit.Limit(systemCeiling),
+			),
+			int64(float64(systemCeiling) * memoryCeilingRatio),
+		},
+		{"minimum floors tiny ceiling", memlimit.Limit(100 << 20), minMemoryCeiling},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := setMemoryCeiling(tc.provider)
+			if err != nil {
+				t.Fatalf("setMemoryCeiling: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("ceiling = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
