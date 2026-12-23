@@ -1996,3 +1996,106 @@ func TestRunWritesUriShards(t *testing.T) {
 		t.Errorf("rebuilt manifest = %+v, want the same binding and zero rows", m2)
 	}
 }
+
+// corruptSource truncates the block at one height a bounded number of times,
+// so extraction fails mid-window after earlier blocks have been processed.
+// Fetch-phase failures consume no spend state; this exercises the reseed path
+// that a processing failure leaves exposed.
+type corruptSource struct {
+	source.BlockSource
+	remaining map[int64]int
+}
+
+func (c *corruptSource) RawBlockAt(ctx context.Context, height int64) ([]byte, string, error) {
+	raw, hash, err := c.BlockSource.RawBlockAt(ctx, height)
+	if err != nil {
+		return nil, "", err
+	}
+	if n := c.remaining[height]; n > 0 {
+		c.remaining[height] = n - 1
+		return raw[:len(raw)-1], hash, nil
+	}
+	return raw, hash, nil
+}
+
+// TestRunReSeedsAfterProcessingFailure pins that a mid-window processing failure
+// reseeds from the ranges the run committed itself. The claim is created in the
+// first range (145151..145154) and spent at 145157; block 145158 fails once
+// during extraction, after 145157 already consumed that outpoint. The retry must
+// still report the spend: reseeding only from the startup range list misses the
+// claim the run created, and the spend silently leaves the event log.
+func TestRunReSeedsAfterProcessingFailure(t *testing.T) {
+	cfg := fixtureConfig(t)
+	cfg.Source.Dir = spendsDir
+	cfg.Scan.Start = spendsFrom
+	fixtureSrc, err := Source(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &corruptSource{BlockSource: fixtureSrc, remaining: map[int64]int{145158: 1}}
+	lv, err := logging.New(cfg.Logging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lv.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- New(cfg, lv.Logger, src).Run(ctx) }()
+	deadline := time.After(15 * time.Second)
+	for {
+		if highestVerified(t, cfg.Store.Dir) >= spendsTip {
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon stopped before the tip: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("daemon did not reach the fixture tip")
+		}
+	}
+
+	ranges, err := scan.VerifiedRanges(cfg.Store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createTxID := ""
+	total := 0
+	var secondEvents []chain.Event
+	for _, rg := range ranges {
+		events, err := scan.ReadEvents(rg.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += len(events)
+		for _, ev := range events {
+			if ev.Height == spendsFrom && ev.ClaimID == spendsClaimID {
+				createTxID = ev.TxID
+			}
+		}
+		if rg.From == spendsFrom+4 {
+			secondEvents = events
+		}
+	}
+	if createTxID == "" {
+		t.Fatal("no creation row for the spent claim in verified ranges")
+	}
+	if total != 11 {
+		t.Fatalf("total verified events = %d, want 11: the retried range lost rows", total)
+	}
+	found := false
+	for _, ev := range secondEvents {
+		if ev.Op == claim.OpClaimSpend && ev.ClaimID == spendsClaimID && ev.TxID == createTxID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("spend of the run-created claim is missing from the retried range")
+	}
+}
