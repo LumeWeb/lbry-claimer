@@ -660,6 +660,28 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 			reason = fmt.Sprintf("checkpoint hash %s does not match last verified range tip %s", cp.Hash, lastRange.Manifest.TipHash)
 		}
 	}
+	// A checkpoint that binds to a verified range boundary is a valid prefix of
+	// the chain: the trie state behind it can be kept and only the ranges past
+	// it replayed. That turns a kill inside a commit window from a full replay
+	// into a tail replay, which is bounded by the windows written after the last
+	// checkpoint. Anything the heal cannot trust falls through to the rebuild.
+	if cp, cpErr := trie.LoadCheckpoint(cpPath); cpErr == nil && cp.Height < last {
+		idx := -1
+		for i, rng := range ranges {
+			if rng.To == cp.Height {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 && idx < len(ranges)-1 && ranges[idx].Manifest.TipHash == cp.Hash {
+			if err := r.healTrie(ctx, dir, cpPath, ranges[idx+1:], cp); err == nil {
+				return nil
+			} else {
+				r.log.Warn("claimtrie heal failed; rebuilding",
+					zap.String("reason", err.Error()), zap.String("previous", reason))
+			}
+		}
+	}
 	r.log.Warn("claimtrie state unusable; rebuilding from verified coverage",
 		zap.String("reason", reason),
 		zap.Int64("from", ranges[0].From),
@@ -723,6 +745,71 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 	r.log.Info("claimtrie rebuilt",
 		zap.Int64("from", ranges[0].From),
 		zap.Int64("to", last),
+		zap.Int64("trie_height", int64(ct.Height())))
+	return nil
+}
+
+// healTrie keeps the claim trie state behind a checkpoint that binds to a
+// verified range boundary and replays only the ranges past it. The recording
+// extractor keeps undo records so a failed tail range rolls back; the tail is
+// bounded by the windows written after the last checkpoint, not by coverage.
+func (r *Runner) healTrie(ctx context.Context, dir, cpPath string, tail []scan.Range, cp *trie.Checkpoint) error {
+	ct, err := trie.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open claim trie: %w", err)
+	}
+	switch {
+	case int64(ct.Height()) > cp.TrieHeight:
+		if err := ct.ResetHeight(int32(cp.TrieHeight)); err != nil {
+			ct.Close()
+			return fmt.Errorf("rewind claim trie: %w", err)
+		}
+	case int64(ct.Height()) < cp.TrieHeight:
+		ct.Close()
+		return fmt.Errorf("claimtrie height %d is behind checkpoint %d", ct.Height(), cp.TrieHeight)
+	}
+	ext := trie.NewExtractor()
+	ext.LoadUTXOs(cp.UTXOs)
+	sc := scan.New(r.src)
+	sc.FetchConcurrency = int(r.cfg.Scan.FetchConcurrency)
+	sc.OnBlock = func(height int64, txs []*wire.MsgTx) error {
+		chgs, err := ext.ChangesForBlock(txs)
+		if err != nil {
+			return fmt.Errorf("heal claimtrie changes for block %d: %w", height, err)
+		}
+		if err := trie.Apply(ct, chgs); err != nil {
+			return fmt.Errorf("heal claimtrie apply at block %d: %w", height, err)
+		}
+		if err := ct.AppendBlock(false); err != nil {
+			return fmt.Errorf("heal claimtrie append block %d: %w", height, err)
+		}
+		return nil
+	}
+	lastRng := tail[len(tail)-1]
+	for _, rng := range tail {
+		if _, err := sc.Scan(ctx, rng.From, rng.To); err != nil {
+			ct.Close()
+			return fmt.Errorf("heal claimtrie %d-%d: %w", rng.From, rng.To, err)
+		}
+	}
+	newCp := trie.Checkpoint{
+		Height:     lastRng.To,
+		TrieHeight: int64(ct.Height()),
+		Hash:       lastRng.Manifest.TipHash,
+		UTXOs:      ext.UnspentUTXOs(),
+	}
+	if err := trie.SaveCheckpointUTXOs(cpPath, newCp.Height, newCp.TrieHeight, newCp.Hash, newCp.UTXOs); err != nil {
+		ct.Close()
+		return fmt.Errorf("save healed checkpoint: %w", err)
+	}
+	// The in-memory checkpoint keeps no UTXO copy: the set lives in the
+	// extractor that takes ownership below, and bounds checks read height and
+	// hash only.
+	newCp.UTXOs = nil
+	r.ct, r.ext, r.cp = ct, ext, &newCp
+	r.log.Info("claimtrie healed from checkpoint",
+		zap.Int64("from", cp.Height+1),
+		zap.Int64("to", lastRng.To),
 		zap.Int64("trie_height", int64(ct.Height())))
 	return nil
 }
