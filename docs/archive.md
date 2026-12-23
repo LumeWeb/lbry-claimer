@@ -474,10 +474,13 @@ snapshot is published once the chain is caught up, which for an archive is every
 time the scan finishes a pass over the source.
 
 A client reads a published slot over HTTP and verifies it the same way as a
-local one; `docs/examples/fetch_view_slot.sh` does both against a served mirror:
+local one; `docs/examples/fetch_view_slot.sh`, `.py`, and `.mjs` do both against
+a served mirror:
 
 ```bash
 docs/examples/fetch_view_slot.sh http://127.0.0.1:8099 <token>
+python3 docs/examples/fetch_view_slot.py http://127.0.0.1:8099 <token>
+node docs/examples/fetch_view_slot.mjs http://127.0.0.1:8099 <token>
 ```
 
 
