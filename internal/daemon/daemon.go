@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -158,12 +159,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	// The reader-facing views are seeded inside seed() from the same read that
 	// builds spend state, so every verified range is parsed once per start.
-	r.contentShards = trie.NewContentShardSet()
-	r.tokenShards = trie.NewTokenShardSet()
-	r.channelShards = trie.NewChannelShardSet()
-	r.nameShards = trie.NewNameShardSet()
-	r.uriShards = trie.NewUriShardSet()
-	r.channelKeys = make(map[string][]trie.ChannelKey)
+	r.initViewState()
 	if err := r.seed(ranges, next); err != nil {
 		return err
 	}
@@ -265,6 +261,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
+// initViewState allocates the reader-facing view sets that seed() fills. Run
+// calls it before seeding so every start builds them through one path.
+func (r *Runner) initViewState() {
+	r.contentShards = trie.NewContentShardSet()
+	r.tokenShards = trie.NewTokenShardSet()
+	r.channelShards = trie.NewChannelShardSet()
+	r.nameShards = trie.NewNameShardSet()
+	r.uriShards = trie.NewUriShardSet()
+	r.channelKeys = make(map[string][]trie.ChannelKey)
+}
+
 // seed replays the events of every verified range below next into the spend
 // index, so a spend of a claim created earlier still resolves. Each range is
 // replayed from its own file and released; only the value-free coverage the
@@ -305,7 +312,36 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 		total += len(ev)
 	}
 	r.log.Info("seeded spend state", zap.Int("events", total), zap.Int64("before_height", next))
+	// The index is derived from the verified event log, so a manifest that
+	// already covers exactly the events seeded here needs no rewrite. Skipping
+	// the start-up rewrite keeps restart cost proportional to new ranges.
+	var topHeight int64
+	for i := range r.events {
+		if r.events[i].Height > topHeight {
+			topHeight = r.events[i].Height
+		}
+	}
+	if indexCurrent(index.Dir(r.cfg.Store.Dir), topHeight, len(r.events)) {
+		r.log.Info("index current; skip start-up rewrite",
+			zap.Int64("to", topHeight), zap.Int("events", len(r.events)))
+		return nil
+	}
 	return r.writeIndex()
+}
+
+// indexCurrent reports whether the on-disk index manifest already describes the
+// given coverage: same format, same highest event height, same event count. A
+// mismatch means the index is stale or absent and must be rebuilt.
+func indexCurrent(dir string, topHeight int64, events int) bool {
+	raw, err := os.ReadFile(index.ManifestPath(dir))
+	if err != nil {
+		return false
+	}
+	var m index.Manifest
+	if json.Unmarshal(raw, &m) != nil {
+		return false
+	}
+	return m.Format == index.Format && m.To == topHeight && m.EventCount == events
 }
 
 // writeIndex exports the query views from every verified event accumulated so
