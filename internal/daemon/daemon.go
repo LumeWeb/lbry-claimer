@@ -160,8 +160,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	// The reader-facing views are seeded inside seed() from the same read that
 	// builds spend state, so every verified range is parsed once per start.
 	r.initViewState()
-	cp, _ := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(r.cfg.Store.Dir)))
-	if err := r.seed(ranges, next, cp); err != nil {
+	if err := r.seed(ranges, next); err != nil {
 		return err
 	}
 	// Register the close before openTrie: a failure inside openTrie can leave
@@ -262,20 +261,6 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
-// viewsBound reports whether every reader-facing manifest binds to the given
-// checkpoint. A single stale or missing view forces the replay path so the sets
-// are never a mix of loaded and folded state.
-func viewsBound(dir string, cp *trie.Checkpoint) bool {
-	if cp == nil {
-		return false
-	}
-	return trie.ContentShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash) &&
-		trie.UriShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash) &&
-		trie.TokenShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash) &&
-		trie.ChannelShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash) &&
-		trie.NameShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash)
-}
-
 // initViewState allocates the reader-facing view sets that seed() fills. Run
 // calls it before seeding so every start builds them through one path.
 func (r *Runner) initViewState() {
@@ -291,41 +276,9 @@ func (r *Runner) initViewState() {
 // index, so a spend of a claim created earlier still resolves. Each range is
 // replayed from its own file and released; only the value-free coverage the
 // index rewrite needs is retained.
-//
-// When every reader-facing manifest binds to cp, the view sets are loaded from
-// their committed shard state instead of folded from replayed events, and rows
-// are added only for ranges past the checkpoint. The spend index and channel
-// keys still gather from every range: keys derive from raw values across all
-// coverage, and the spend state is not part of the shard files.
-func (r *Runner) seed(ranges []scan.Range, next int64, cp *trie.Checkpoint) error {
+func (r *Runner) seed(ranges []scan.Range, next int64) error {
 	if next <= 1 || len(ranges) == 0 {
 		return nil
-	}
-	dir := trie.Dir(r.cfg.Store.Dir)
-	loaded := viewsBound(dir, cp)
-	if loaded {
-		content, err := trie.LoadContentShards(dir)
-		if err != nil {
-			return fmt.Errorf("load content shards: %w", err)
-		}
-		uri, err := trie.LoadUriShards(dir)
-		if err != nil {
-			return fmt.Errorf("load uri shards: %w", err)
-		}
-		token, err := trie.LoadTokenShards(dir)
-		if err != nil {
-			return fmt.Errorf("load token shards: %w", err)
-		}
-		channel, err := trie.LoadChannelShards(dir)
-		if err != nil {
-			return fmt.Errorf("load channel shards: %w", err)
-		}
-		names, err := trie.LoadNameShards(dir)
-		if err != nil {
-			return fmt.Errorf("load name shards: %w", err)
-		}
-		r.contentShards, r.uriShards = content, uri
-		r.tokenShards, r.channelShards, r.nameShards = token, channel, names
 	}
 	total := 0
 	for _, rg := range ranges {
@@ -346,16 +299,12 @@ func (r *Runner) seed(ranges []scan.Range, next int64, cp *trie.Checkpoint) erro
 		}
 		r.scan.Seed(ev)
 		trie.MergeChannelKeys(r.channelKeys, trie.ChannelKeysFrom(ev))
-		// Loaded sets already hold every row at or below the checkpoint; adding
-		// replayed rows for those ranges would rewrite slots that are committed.
-		if !loaded || rg.From > cp.Height {
-			r.contentShards.Add(trie.ContentRowsFrom(ev))
-			r.tokenShards.Add(trie.TokenRowsFrom(ev))
-			seedRows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
-			r.channelShards.Add(seedRows)
-			r.nameShards.Add(trie.NameRowsFrom(ev))
-			r.uriShards.Add(trie.URIRowsFrom(ev))
-		}
+		r.contentShards.Add(trie.ContentRowsFrom(ev))
+		r.tokenShards.Add(trie.TokenRowsFrom(ev))
+		seedRows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
+		r.channelShards.Add(seedRows)
+		r.nameShards.Add(trie.NameRowsFrom(ev))
+		r.uriShards.Add(trie.URIRowsFrom(ev))
 		for i := range ev {
 			ev[i].Value = nil
 		}

@@ -138,7 +138,7 @@ func TestStartSkipsIndexRewriteWhenCurrent(t *testing.T) {
 	core, logs := observer.New(zap.InfoLevel)
 	r := New(cfg, zap.New(core), src)
 	r.initViewState()
-	if err := r.seed(ranges, lastTo+1, nil); err != nil {
+	if err := r.seed(ranges, lastTo+1); err != nil {
 		t.Fatal(err)
 	}
 	assertMessage(t, logs, "index current; skip start-up rewrite", true)
@@ -165,7 +165,7 @@ func TestStartSkipsIndexRewriteWhenCurrent(t *testing.T) {
 	core2, logs2 := observer.New(zap.InfoLevel)
 	r2 := New(cfg, zap.New(core2), src)
 	r2.initViewState()
-	if err := r2.seed(ranges, lastTo+1, nil); err != nil {
+	if err := r2.seed(ranges, lastTo+1); err != nil {
 		t.Fatal(err)
 	}
 	assertMessage(t, logs2, "index written", true)
