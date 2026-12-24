@@ -1,6 +1,7 @@
 package trie
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -224,5 +225,41 @@ func TestLoadNameShardsMissingChunkErrors(t *testing.T) {
 	}
 	if _, err := LoadNameShards(dir); err == nil {
 		t.Fatal("load accepted a missing chunk file")
+	}
+}
+
+// TestLoadersRejectForeignManifestLayout pins that a loader reads the manifest
+// first and refuses a layout whose format or bit count disagrees with the writer:
+// a directory of other-width slot files must fail the load, not decode to an
+// empty set the next commit would prune slots of.
+func TestLoadersRejectForeignManifestLayout(t *testing.T) {
+	rows := []ContentPointer{
+		{Kind: "claim", Hash: "aa", Name: "n1", ClaimID: "c1"},
+	}
+	dir := t.TempDir()
+	s := NewContentShardSet()
+	s.Add(rows)
+	if _, err := s.Write(dir, 8, 8, "hash"); err != nil {
+		t.Fatal(err)
+	}
+
+	md, err := os.ReadFile(ContentShardsManifestPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m ShardManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		t.Fatal(err)
+	}
+	m.Bits++
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ContentShardsManifestPath(dir), out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadContentShards(dir); err == nil {
+		t.Fatal("load accepted a manifest whose bits disagree with the layout")
 	}
 }

@@ -19,7 +19,23 @@ import (
 
 // allSlotRows returns every row in every slot file of the view, in file order.
 // Slots are disjoint by key, so file order cannot change how Add folds them.
+// The manifest is read first and must agree with this writer's format and bit
+// count: a directory holding files of another layout would otherwise decode to
+// zero rows without error, and a loaded set that empty would let the next commit
+// prune slots it never saw.
 func allSlotRows[T any](v shardView) ([]T, error) {
+	md, err := os.ReadFile(v.manifest)
+	if err != nil {
+		return nil, err
+	}
+	var m ShardManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		return nil, fmt.Errorf("decode %s shards manifest: %w", v.viewName, err)
+	}
+	if m.Format != v.format || m.Bits != v.bits {
+		return nil, fmt.Errorf("%s shards manifest format %q bits %d, want %q with %d bits",
+			v.viewName, m.Format, m.Bits, v.format, v.bits)
+	}
 	entries, err := os.ReadDir(v.shardDir)
 	if err != nil {
 		return nil, err
@@ -121,18 +137,22 @@ func LoadNameShards(dir string) (*NameShardSet, error) {
 	// Every chunk the manifest records must be present and readable. A missing or
 	// unreadable chunk fails the load rather than seeding a silently incomplete
 	// directory; files that are not chunk names (state, temporaries) are left alone
-	// the way the writer leaves them.
+	// the way the writer leaves them. Rows accumulate into one fold: Add re-sorts
+	// the whole set per call, so per-chunk calls would re-sort millions of rows once
+	// per chunk.
+	var rows []NamePointer
 	for i := 0; i < m.Chunks; i++ {
 		name := nameChunkFileName(i)
 		data, err := os.ReadFile(filepath.Join(v.shardDir, name))
 		if err != nil {
 			return nil, fmt.Errorf("read name chunk %s: %w", name, err)
 		}
-		rows, err := readSlotRows[NamePointer](v, name, data)
+		got, err := readSlotRows[NamePointer](v, name, data)
 		if err != nil {
 			return nil, err
 		}
-		s.Add(rows)
+		rows = append(rows, got...)
 	}
+	s.Add(rows)
 	return s, nil
 }
