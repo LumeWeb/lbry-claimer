@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -158,13 +159,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	// The reader-facing views are seeded inside seed() from the same read that
 	// builds spend state, so every verified range is parsed once per start.
-	r.contentShards = trie.NewContentShardSet()
-	r.tokenShards = trie.NewTokenShardSet()
-	r.channelShards = trie.NewChannelShardSet()
-	r.nameShards = trie.NewNameShardSet()
-	r.uriShards = trie.NewUriShardSet()
-	r.channelKeys = make(map[string][]trie.ChannelKey)
-	if err := r.seed(ranges, next); err != nil {
+	r.initViewState()
+	cp, _ := trie.LoadCheckpoint(trie.CheckpointPath(trie.Dir(r.cfg.Store.Dir)))
+	if err := r.seed(ranges, next, cp); err != nil {
 		return err
 	}
 	// Register the close before openTrie: a failure inside openTrie can leave
@@ -265,13 +262,70 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
+// viewsBound reports whether every reader-facing manifest binds to the given
+// checkpoint. A single stale or missing view forces the replay path so the sets
+// are never a mix of loaded and folded state.
+func viewsBound(dir string, cp *trie.Checkpoint) bool {
+	if cp == nil {
+		return false
+	}
+	return trie.ContentShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash) &&
+		trie.UriShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash) &&
+		trie.TokenShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash) &&
+		trie.ChannelShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash) &&
+		trie.NameShardsBound(dir, cp.Height, cp.TrieHeight, cp.Hash)
+}
+
+// initViewState allocates the reader-facing view sets that seed() fills. Run
+// calls it before seeding so every start builds them through one path.
+func (r *Runner) initViewState() {
+	r.contentShards = trie.NewContentShardSet()
+	r.tokenShards = trie.NewTokenShardSet()
+	r.channelShards = trie.NewChannelShardSet()
+	r.nameShards = trie.NewNameShardSet()
+	r.uriShards = trie.NewUriShardSet()
+	r.channelKeys = make(map[string][]trie.ChannelKey)
+}
+
 // seed replays the events of every verified range below next into the spend
 // index, so a spend of a claim created earlier still resolves. Each range is
 // replayed from its own file and released; only the value-free coverage the
 // index rewrite needs is retained.
-func (r *Runner) seed(ranges []scan.Range, next int64) error {
+//
+// When every reader-facing manifest binds to cp, the view sets are loaded from
+// their committed shard state instead of folded from replayed events, and rows
+// are added only for ranges past the checkpoint. The spend index and channel
+// keys still gather from every range: keys derive from raw values across all
+// coverage, and the spend state is not part of the shard files.
+func (r *Runner) seed(ranges []scan.Range, next int64, cp *trie.Checkpoint) error {
 	if next <= 1 || len(ranges) == 0 {
 		return nil
+	}
+	dir := trie.Dir(r.cfg.Store.Dir)
+	loaded := viewsBound(dir, cp)
+	if loaded {
+		content, err := trie.LoadContentShards(dir)
+		if err != nil {
+			return fmt.Errorf("load content shards: %w", err)
+		}
+		uri, err := trie.LoadUriShards(dir)
+		if err != nil {
+			return fmt.Errorf("load uri shards: %w", err)
+		}
+		token, err := trie.LoadTokenShards(dir)
+		if err != nil {
+			return fmt.Errorf("load token shards: %w", err)
+		}
+		channel, err := trie.LoadChannelShards(dir)
+		if err != nil {
+			return fmt.Errorf("load channel shards: %w", err)
+		}
+		names, err := trie.LoadNameShards(dir)
+		if err != nil {
+			return fmt.Errorf("load name shards: %w", err)
+		}
+		r.contentShards, r.uriShards = content, uri
+		r.tokenShards, r.channelShards, r.nameShards = token, channel, names
 	}
 	total := 0
 	for _, rg := range ranges {
@@ -292,12 +346,16 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 		}
 		r.scan.Seed(ev)
 		trie.MergeChannelKeys(r.channelKeys, trie.ChannelKeysFrom(ev))
-		r.contentShards.Add(trie.ContentRowsFrom(ev))
-		r.tokenShards.Add(trie.TokenRowsFrom(ev))
-		seedRows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
-		r.channelShards.Add(seedRows)
-		r.nameShards.Add(trie.NameRowsFrom(ev))
-		r.uriShards.Add(trie.URIRowsFrom(ev))
+		// Loaded sets already hold every row at or below the checkpoint; adding
+		// replayed rows for those ranges would rewrite slots that are committed.
+		if !loaded || rg.From > cp.Height {
+			r.contentShards.Add(trie.ContentRowsFrom(ev))
+			r.tokenShards.Add(trie.TokenRowsFrom(ev))
+			seedRows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
+			r.channelShards.Add(seedRows)
+			r.nameShards.Add(trie.NameRowsFrom(ev))
+			r.uriShards.Add(trie.URIRowsFrom(ev))
+		}
 		for i := range ev {
 			ev[i].Value = nil
 		}
@@ -305,7 +363,49 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 		total += len(ev)
 	}
 	r.log.Info("seeded spend state", zap.Int("events", total), zap.Int64("before_height", next))
+	// The index is derived from the verified event log, so a manifest that
+	// already covers exactly the events seeded here needs no rewrite. Skipping
+	// the start-up rewrite keeps restart cost proportional to new ranges.
+	var topHeight int64
+	for i := range r.events {
+		if r.events[i].Height > topHeight {
+			topHeight = r.events[i].Height
+		}
+	}
+	if indexCurrent(index.Dir(r.cfg.Store.Dir), topHeight, len(r.events)) {
+		r.log.Info("index current; skip start-up rewrite",
+			zap.Int64("to", topHeight), zap.Int("events", len(r.events)))
+		return nil
+	}
 	return r.writeIndex()
+}
+
+// indexCurrent reports whether the on-disk index manifest already describes the
+// given coverage: same format, same highest event height, same event count. A
+// mismatch means the index is stale or absent and must be rebuilt.
+func indexCurrent(dir string, topHeight int64, events int) bool {
+	raw, err := os.ReadFile(index.ManifestPath(dir))
+	if err != nil {
+		return false
+	}
+	var m index.Manifest
+	if json.Unmarshal(raw, &m) != nil {
+		return false
+	}
+	if m.Format != index.Format || m.To != topHeight || m.EventCount != events {
+		return false
+	}
+	// The manifest records which view files the last write produced. A recorded
+	// file that is gone means the store lost view data the manifest still claims,
+	// so the rewrite path must come back; presence alone is what this gate can
+	// check cheaply, and content-level verification stays with readers and the
+	// next rewrite.
+	for _, v := range m.Views {
+		if _, err := os.Stat(filepath.Join(dir, v.File)); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // writeIndex exports the query views from every verified event accumulated so
@@ -624,6 +724,28 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 			reason = fmt.Sprintf("checkpoint hash %s does not match last verified range tip %s", cp.Hash, lastRange.Manifest.TipHash)
 		}
 	}
+	// A checkpoint that binds to a verified range boundary is a valid prefix of
+	// the chain: the trie state behind it can be kept and only the ranges past
+	// it replayed. That turns a kill inside a commit window from a full replay
+	// into a tail replay, which is bounded by the windows written after the last
+	// checkpoint. Anything the heal cannot trust falls through to the rebuild.
+	if cp, cpErr := trie.LoadCheckpoint(cpPath); cpErr == nil && cp.Height < last {
+		idx := -1
+		for i, rng := range ranges {
+			if rng.To == cp.Height {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 && idx < len(ranges)-1 && ranges[idx].Manifest.TipHash == cp.Hash {
+			if err := r.healTrie(ctx, dir, cpPath, ranges[idx+1:], cp); err == nil {
+				return nil
+			} else {
+				r.log.Warn("claimtrie heal failed; rebuilding",
+					zap.String("reason", err.Error()), zap.String("previous", reason))
+			}
+		}
+	}
 	r.log.Warn("claimtrie state unusable; rebuilding from verified coverage",
 		zap.String("reason", reason),
 		zap.Int64("from", ranges[0].From),
@@ -687,6 +809,71 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 	r.log.Info("claimtrie rebuilt",
 		zap.Int64("from", ranges[0].From),
 		zap.Int64("to", last),
+		zap.Int64("trie_height", int64(ct.Height())))
+	return nil
+}
+
+// healTrie keeps the claim trie state behind a checkpoint that binds to a
+// verified range boundary and replays only the ranges past it. The recording
+// extractor keeps undo records so a failed tail range rolls back; the tail is
+// bounded by the windows written after the last checkpoint, not by coverage.
+func (r *Runner) healTrie(ctx context.Context, dir, cpPath string, tail []scan.Range, cp *trie.Checkpoint) error {
+	ct, err := trie.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open claim trie: %w", err)
+	}
+	switch {
+	case int64(ct.Height()) > cp.TrieHeight:
+		if err := ct.ResetHeight(int32(cp.TrieHeight)); err != nil {
+			ct.Close()
+			return fmt.Errorf("rewind claim trie: %w", err)
+		}
+	case int64(ct.Height()) < cp.TrieHeight:
+		ct.Close()
+		return fmt.Errorf("claimtrie height %d is behind checkpoint %d", ct.Height(), cp.TrieHeight)
+	}
+	ext := trie.NewExtractor()
+	ext.LoadUTXOs(cp.UTXOs)
+	sc := scan.New(r.src)
+	sc.FetchConcurrency = int(r.cfg.Scan.FetchConcurrency)
+	sc.OnBlock = func(height int64, txs []*wire.MsgTx) error {
+		chgs, err := ext.ChangesForBlock(txs)
+		if err != nil {
+			return fmt.Errorf("heal claimtrie changes for block %d: %w", height, err)
+		}
+		if err := trie.Apply(ct, chgs); err != nil {
+			return fmt.Errorf("heal claimtrie apply at block %d: %w", height, err)
+		}
+		if err := ct.AppendBlock(false); err != nil {
+			return fmt.Errorf("heal claimtrie append block %d: %w", height, err)
+		}
+		return nil
+	}
+	lastRng := tail[len(tail)-1]
+	for _, rng := range tail {
+		if _, err := sc.Scan(ctx, rng.From, rng.To); err != nil {
+			ct.Close()
+			return fmt.Errorf("heal claimtrie %d-%d: %w", rng.From, rng.To, err)
+		}
+	}
+	newCp := trie.Checkpoint{
+		Height:     lastRng.To,
+		TrieHeight: int64(ct.Height()),
+		Hash:       lastRng.Manifest.TipHash,
+		UTXOs:      ext.UnspentUTXOs(),
+	}
+	if err := trie.SaveCheckpointUTXOs(cpPath, newCp.Height, newCp.TrieHeight, newCp.Hash, newCp.UTXOs); err != nil {
+		ct.Close()
+		return fmt.Errorf("save healed checkpoint: %w", err)
+	}
+	// The in-memory checkpoint keeps no UTXO copy: the set lives in the
+	// extractor that takes ownership below, and bounds checks read height and
+	// hash only.
+	newCp.UTXOs = nil
+	r.ct, r.ext, r.cp = ct, ext, &newCp
+	r.log.Info("claimtrie healed from checkpoint",
+		zap.Int64("from", cp.Height+1),
+		zap.Int64("to", lastRng.To),
 		zap.Int64("trie_height", int64(ct.Height())))
 	return nil
 }
