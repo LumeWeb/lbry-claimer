@@ -392,7 +392,20 @@ func indexCurrent(dir string, topHeight int64, events int) bool {
 	if json.Unmarshal(raw, &m) != nil {
 		return false
 	}
-	return m.Format == index.Format && m.To == topHeight && m.EventCount == events
+	if m.Format != index.Format || m.To != topHeight || m.EventCount != events {
+		return false
+	}
+	// The manifest records which view files the last write produced. A recorded
+	// file that is gone means the store lost view data the manifest still claims,
+	// so the rewrite path must come back; presence alone is what this gate can
+	// check cheaply, and content-level verification stays with readers and the
+	// next rewrite.
+	for _, v := range m.Views {
+		if _, err := os.Stat(filepath.Join(dir, v.File)); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // writeIndex exports the query views from every verified event accumulated so

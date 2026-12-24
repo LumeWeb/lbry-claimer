@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,6 +15,38 @@ import (
 	"go.lumeweb.com/lbry-claimer/internal/scan"
 	"go.lumeweb.com/lbry-claimer/internal/trie"
 )
+
+// TestIndexCurrentRequiresRecordedViewFiles pins that a manifest claiming view
+// files the store does not have is not current: the rewrite path must come back
+// when view data is lost behind an intact manifest.
+func TestIndexCurrentRequiresRecordedViewFiles(t *testing.T) {
+	dir := t.TempDir()
+	m := index.Manifest{
+		Format:     index.Format,
+		To:         7,
+		EventCount: 3,
+		Views:      []index.View{{ID: "winners", File: "views/winners.jsonl", Count: 2, Root: "r"}},
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(index.ManifestPath(dir), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if indexCurrent(dir, 7, 3) {
+		t.Fatal("gate called a store with a missing view file current")
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "views"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "views", "winners.jsonl"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !indexCurrent(dir, 7, 3) {
+		t.Fatal("gate rejected a store whose recorded view file is present")
+	}
+}
 
 // TestIndexCurrentBranches pins the gate that skips the start-up index rewrite:
 // a manifest matching format, highest height, and event count is current; every
