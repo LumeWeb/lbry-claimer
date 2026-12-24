@@ -736,6 +736,13 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 		if _, err := sc.Scan(ctx, rng.From, rng.To); err != nil {
 			return fmt.Errorf("rebuild claimtrie %d-%d: %w", rng.From, rng.To, err)
 		}
+		// A kill inside a rebuild loses every range scanned so far unless the
+		// checkpoint advances with each one. Saving it per range lets the next
+		// start heal the tail instead of beginning the rebuild over.
+		ct.FlushToDisk()
+		if err := trie.SaveCheckpointUTXOs(cpPath, rng.To, int64(ct.Height()), rng.Manifest.TipHash, ext.UnspentUTXOs()); err != nil {
+			return fmt.Errorf("rebuild checkpoint %d-%d: %w", rng.From, rng.To, err)
+		}
 		// The range manifest already carries the tip hash; reading it off the
 		// scan result would retain every header the rebuild discards.
 		lastHash = rng.Manifest.TipHash
