@@ -1,6 +1,8 @@
 package trie
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,6 +34,11 @@ func allSlotRows[T any](v shardView) ([]T, error) {
 	sort.Strings(names)
 	var rows []T
 	for _, name := range names {
+		// Only files this layout's slot naming produces are read; a leftover from
+		// another width, a temporary file, or anything planted is never decoded.
+		if _, ok := parseShardFileName(name, v.bits); !ok {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(v.shardDir, name))
 		if err != nil {
 			return nil, err
@@ -98,34 +105,30 @@ func LoadChannelShards(dir string) (*ChannelShardSet, error) {
 // readSlotRows like every other shard file.
 func LoadNameShards(dir string) (*NameShardSet, error) {
 	v := nameShardView(dir)
-	entries, err := os.ReadDir(v.shardDir)
+	md, err := os.ReadFile(NameShardsManifestPath(dir))
 	if err != nil {
 		return nil, err
 	}
-	idx := make(map[int]string)
-	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		i, ok := parseNameChunkFileName(e.Name())
-		if !ok {
-			continue
-		}
-		idx[i] = e.Name()
+	var m NameShardsManifest
+	if err := json.Unmarshal(md, &m); err != nil {
+		return nil, fmt.Errorf("decode name shards manifest: %w", err)
 	}
-	order := make([]int, 0, len(idx))
-	for i := range idx {
-		order = append(order, i)
+	if m.Format != NameShardsFormat {
+		return nil, fmt.Errorf("name shards manifest format %q, want %q", m.Format, NameShardsFormat)
 	}
-	sort.Ints(order)
 
 	s := NewNameShardSet()
-	for _, i := range order {
-		data, err := os.ReadFile(filepath.Join(v.shardDir, idx[i]))
+	// Every chunk the manifest records must be present and readable. A missing or
+	// unreadable chunk fails the load rather than seeding a silently incomplete
+	// directory; files that are not chunk names (state, temporaries) are left alone
+	// the way the writer leaves them.
+	for i := 0; i < m.Chunks; i++ {
+		name := nameChunkFileName(i)
+		data, err := os.ReadFile(filepath.Join(v.shardDir, name))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read name chunk %s: %w", name, err)
 		}
-		rows, err := readSlotRows[NamePointer](v, idx[i], data)
+		rows, err := readSlotRows[NamePointer](v, name, data)
 		if err != nil {
 			return nil, err
 		}

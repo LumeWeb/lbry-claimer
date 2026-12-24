@@ -169,3 +169,60 @@ func TestLoadersRewriteIdenticalToReplay(t *testing.T) {
 		assertSameTree(t, dirFilesHash(t, dirA), dirFilesHash(t, dirB))
 	})
 }
+
+// TestLoadersIgnoreForeignFiles pins the name filter: files that are not this
+// layout's slot names -- wrong width, wrong extension, planted leftovers -- are
+// never decoded into a loaded set.
+func TestLoadersIgnoreForeignFiles(t *testing.T) {
+	rows := []ContentPointer{
+		{Kind: "claim", Hash: "aa", Name: "n1", ClaimID: "c1"},
+	}
+
+	clean := t.TempDir()
+	replay := NewContentShardSet()
+	replay.Add(rows)
+	if _, err := replay.Write(clean, 8, 8, "hash"); err != nil {
+		t.Fatal(err)
+	}
+
+	planted := t.TempDir()
+	if _, err := replay.Write(planted, 8, 8, "hash"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"foreign.jsonl", "012345.jsonl", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(ContentShardsDir(planted), name), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	loaded, err := LoadContentShards(planted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := loaded.Write(out, 8, 8, "hash"); err != nil {
+		t.Fatal(err)
+	}
+	assertSameTree(t, dirFilesHash(t, clean), dirFilesHash(t, out))
+}
+
+// TestLoadNameShardsMissingChunkErrors pins that a chunk the manifest records but
+// disk lacks fails the load instead of seeding an incomplete directory.
+func TestLoadNameShardsMissingChunkErrors(t *testing.T) {
+	rows := []NamePointer{
+		{Name: "alpha", ClaimID: "c1", Height: 5},
+		{Name: "beta", ClaimID: "c2", Height: 6},
+	}
+	dir := t.TempDir()
+	s := NewNameShardSet()
+	s.Add(rows)
+	if _, err := s.Write(dir, 8, 8, "hash"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(NameShardsDir(dir), nameChunkFileName(0))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadNameShards(dir); err == nil {
+		t.Fatal("load accepted a missing chunk file")
+	}
+}
