@@ -514,6 +514,11 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 			return fmt.Errorf("%w: append trie block: %w", errTrieCommit, err)
 		}
 	}
+	// The checkpoint below may only claim trie state that is durable. lbcd
+	// persists the trie on Close or an explicit flush, so without a flush here a
+	// hard kill leaves the persisted trie behind the checkpoint and every start
+	// falls to a rebuild. Flushing per range keeps that class unreachable.
+	r.ct.FlushToDisk()
 	if err := trie.SaveCheckpointUTXOs(cpPath, m.To, int64(r.ct.Height()), res.TipHash(), r.ext.UnspentUTXOs()); err != nil {
 		return fmt.Errorf("%w: save trie checkpoint: %w", errTrieCommit, err)
 	}
@@ -792,6 +797,7 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 		Hash:       lastHash,
 		UTXOs:      ext.UnspentUTXOs(),
 	}
+	ct.FlushToDisk()
 	if err := trie.SaveCheckpointUTXOs(cpPath, newCp.Height, newCp.TrieHeight, newCp.Hash, newCp.UTXOs); err != nil {
 		return fmt.Errorf("save rebuilt checkpoint: %w", err)
 	}
@@ -862,6 +868,7 @@ func (r *Runner) healTrie(ctx context.Context, dir, cpPath string, tail []scan.R
 		Hash:       lastRng.Manifest.TipHash,
 		UTXOs:      ext.UnspentUTXOs(),
 	}
+	ct.FlushToDisk()
 	if err := trie.SaveCheckpointUTXOs(cpPath, newCp.Height, newCp.TrieHeight, newCp.Hash, newCp.UTXOs); err != nil {
 		ct.Close()
 		return fmt.Errorf("save healed checkpoint: %w", err)
