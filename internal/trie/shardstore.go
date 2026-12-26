@@ -820,7 +820,7 @@ func SwapRefold(view, stagedRoot, liveDir string) error {
 
 	// restore puts back what readers were using before this swap began.
 	restore := func() error {
-		os.RemoveAll(liveShard)
+		_ = os.RemoveAll(liveShard) // best effort: the swap already failed
 		if _, err := os.Stat(asideShard); err == nil {
 			if rerr := os.Rename(asideShard, liveShard); rerr != nil {
 				return fmt.Errorf("restore %s shards: %w", view, rerr)
@@ -828,7 +828,7 @@ func SwapRefold(view, stagedRoot, liveDir string) error {
 		}
 		for _, old := range []string{liveState + ".old", liveManifest + ".old"} {
 			if _, err := os.Stat(old); err == nil {
-				os.Rename(old, strings.TrimSuffix(old, ".old"))
+				_ = os.Rename(old, strings.TrimSuffix(old, ".old")) // best effort restore
 			}
 		}
 		return nil
@@ -857,9 +857,9 @@ func SwapRefold(view, stagedRoot, liveDir string) error {
 		}
 	}
 
-	os.RemoveAll(asideShard)
+	_ = os.RemoveAll(asideShard)
 	for _, p := range []string{liveState + ".old", liveManifest + ".old"} {
-		os.Remove(p)
+		_ = os.Remove(p)
 	}
 	return nil
 }
