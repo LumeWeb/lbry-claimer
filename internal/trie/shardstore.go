@@ -184,6 +184,22 @@ func readSlotRows[T any](v shardView, file string, data []byte) ([]T, error) {
 	return rows, nil
 }
 
+// ErrShardStateUnusable marks writer state the incremental commit path cannot
+// vouch for: legacy-shaped, missing over existing slot files, or holding a slot
+// outside the layout. Callers fall back to a full rewrite from verified coverage,
+// which costs one rewrite and never correctness.
+var ErrShardStateUnusable = errors.New("writer state unusable")
+
+// slotState is one occupied slot as recorded by the counted writer state: the
+// body sha256 of its file plus the row count it holds. The count lets a merge
+// commit keep manifest totals exact without re-reading untouched slots. A
+// legacy-shaped state file (plain sha strings) carries no counts and is not
+// usable incrementally -- only a full rewrite can vouch for those rows.
+type slotState struct {
+	SHA256 string `json:"sha"`
+	Count  int    `json:"count"`
+}
+
 // loadShardState reads a view's writer-side state file and returns each occupied
 // slot's recorded body sha256, or nil when there is nothing usable to compare
 // against: a missing, unreadable, or malformed state file, or one holding a
@@ -194,7 +210,7 @@ func loadShardState(path string, bits int) map[int]string {
 	if err != nil {
 		return nil
 	}
-	var raw map[string]string
+	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(md, &raw); err != nil {
 		return nil
 	}
@@ -204,9 +220,68 @@ func loadShardState(path string, bits int) map[int]string {
 		if err != nil || slot < 0 || slot >= 1<<bits {
 			return nil
 		}
-		out[slot] = val
+		// A legacy state file holds plain sha strings; the counted shape is an
+		// object. Both parse here -- this reader only promises the shas.
+		var legacy string
+		if json.Unmarshal(val, &legacy) == nil {
+			out[slot] = legacy
+			continue
+		}
+		var st slotState
+		if json.Unmarshal(val, &st) != nil || st.SHA256 == "" {
+			return nil
+		}
+		out[slot] = st.SHA256
 	}
 	return out
+}
+
+// loadShardStateEntries reads a view's writer-side state in its counted shape:
+// each occupied slot's body sha256 and row count. It reports false when the
+// state is missing, malformed, legacy-shaped (plain shas without counts), or
+// holds a slot outside the layout; callers then either start a fresh empty set
+// (no slot files exist) or fall back to a full rewrite.
+func loadShardStateEntries(path string, bits int) (map[int]slotState, bool) {
+	md, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(md, &raw); err != nil {
+		return nil, false
+	}
+	out := make(map[int]slotState, len(raw))
+	for k, val := range raw {
+		slot, err := strconv.Atoi(k)
+		if err != nil || slot < 0 || slot >= 1<<bits {
+			return nil, false
+		}
+		var st slotState
+		if json.Unmarshal(val, &st) != nil || st.SHA256 == "" || st.Count < 0 {
+			return nil, false
+		}
+		out[slot] = st
+	}
+	return out, true
+}
+
+// shardDirHasSlotFiles reports whether the directory holds any file that parses
+// as one of this layout's slot files. It separates a genuinely fresh set (no
+// state, no slots) from an existing set whose state went missing or legacy.
+func shardDirHasSlotFiles(dir string, bits int) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if _, ok := parseShardFileName(e.Name(), bits); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // commitShards writes the shard set into v: one self-describing file per
@@ -239,17 +314,17 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 		count += len(rows)
 	}
 
-	prev := loadShardState(v.state, v.bits)
-	state := make(map[int]string, len(slots))
+	prev, _ := loadShardStateEntries(v.state, v.bits)
+	state := make(map[int]slotState, len(slots))
 
 	for _, slot := range sorted {
 		rows := slots[slot]
 		file := shardFileName(v.bits, slot)
 		path := filepath.Join(v.shardDir, file)
 		if dirty != nil && !dirty[slot] {
-			if _, ok := prev[slot]; ok {
+			if old, ok := prev[slot]; ok && old.SHA256 != "" {
 				if _, err := os.Stat(path); err == nil {
-					state[slot] = prev[slot]
+					state[slot] = slotState{SHA256: old.SHA256, Count: len(rows)}
 					continue
 				}
 			}
@@ -262,16 +337,16 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 		// one behind; when the state records this slot's sha256 and the file is
 		// present, the existing file already commits identical bytes -- including
 		// a tampered one an unchanged rewrite must not repair.
-		if old, ok := prev[slot]; ok && old == sha {
+		if old, ok := prev[slot]; ok && old.SHA256 == sha {
 			if _, err := os.Stat(path); err == nil {
-				state[slot] = sha
+				state[slot] = slotState{SHA256: sha, Count: len(rows)}
 				continue
 			}
 		}
 		if err := writeFileAtomic(path, data, v.temp); err != nil {
 			return nil, err
 		}
-		state[slot] = sha
+		state[slot] = slotState{SHA256: sha, Count: len(rows)}
 	}
 
 	// A slot whose last row left must not keep a file. Prune every slot file
@@ -314,6 +389,157 @@ func commitShards[T any](v shardView, slots map[int][]T, dirty map[int]bool, hei
 		Bits:       v.bits,
 		Count:      count,
 		Slots:      len(sorted),
+	}
+	md, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("marshal %s shards manifest: %w", v.viewName, err)
+	}
+	if err := writeFileAtomic(v.manifest, md, v.temp); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// loadSlotRowsFile reads and verifies one slot file of v through readSlotRows:
+// a missing file reads as no rows, and a file that fails its own header check is
+// reported as ErrShardStateUnusable so the caller falls back to a full rewrite
+// rather than trusting partial rows.
+func loadSlotRowsFile[T any](v shardView, slot int) ([]T, error) {
+	file := shardFileName(v.bits, slot)
+	data, err := os.ReadFile(filepath.Join(v.shardDir, file))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s shard %q: %w", v.noun, file, err)
+	}
+	rows, err := readSlotRows[T](v, file, data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s shard %q: %v", ErrShardStateUnusable, v.noun, file, err)
+	}
+	return rows, nil
+}
+
+// mergeCommitShards commits rows into the shard set already on disk in v: only
+// the slots the rows touch are read back (verified against their own headers),
+// folded with fold under the view's invariant, and rewritten; untouched occupied
+// slots keep their files and contribute their recorded counts to the manifest.
+// B is the batch row type the caller hands in (it places each row into its slot
+// via slotKey); A is the file row type the slot stores (rendered with fileKey).
+// Most views have A == B; the winner view folds WinnerDelta batches into Winner
+// rows. Pruning runs over the union of previously occupied and touched slots, so
+// a slot whose last row left never keeps a file. The state file records every
+// occupied slot with its count, and the slim manifest is written last, exactly
+// as commitShards does.
+//
+// A writer state that is missing over existing slot files, legacy-shaped, or
+// corrupt fails with ErrShardStateUnusable before anything is written: only a
+// full rewrite can vouch for those rows. An empty rows slice touches nothing and
+// rebinds the manifest to the new checkpoint state.
+func mergeCommitShards[A, B any](v shardView, rows []B, fold func(existing []A, batch []B) []A, height, trieHeight int64, tipHash string, slotKey func(B) string, fileKey func(A) string) (*ShardManifest, error) {
+	if err := os.MkdirAll(v.dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(v.shardDir, 0o755); err != nil {
+		return nil, err
+	}
+	prev, ok := loadShardStateEntries(v.state, v.bits)
+	if !ok {
+		if shardDirHasSlotFiles(v.shardDir, v.bits) {
+			return nil, fmt.Errorf("%w: %s writer state missing or legacy-shaped while slot files exist", ErrShardStateUnusable, v.viewName)
+		}
+		prev = map[int]slotState{}
+	}
+	batches := groupShards(rows, v.domain, v.bits, slotKey)
+	touched := slices.Sorted(maps.Keys(batches))
+
+	newState := make(map[int]slotState, len(prev)+len(touched))
+	count := 0
+	for slot, st := range prev {
+		if _, isTouched := batches[slot]; isTouched {
+			continue
+		}
+		file := shardFileName(v.bits, slot)
+		if _, err := os.Stat(filepath.Join(v.shardDir, file)); err != nil {
+			return nil, fmt.Errorf("%w: %s slot %s recorded occupied but missing: %v", ErrShardStateUnusable, v.noun, file, err)
+		}
+		newState[slot] = st
+		count += st.Count
+	}
+	for _, slot := range touched {
+		// A slot the state records occupied must still hold its file: a touched
+		// slot whose file is gone would fold from nothing and silently drop the
+		// rows recorded behind it.
+		if _, recorded := prev[slot]; recorded {
+			file := shardFileName(v.bits, slot)
+			if _, err := os.Stat(filepath.Join(v.shardDir, file)); err != nil {
+				return nil, fmt.Errorf("%w: %s slot %s recorded occupied but missing: %v", ErrShardStateUnusable, v.noun, file, err)
+			}
+		}
+		existing, err := loadSlotRowsFile[A](v, slot)
+		if err != nil {
+			return nil, err
+		}
+		folded := fold(existing, batches[slot])
+		if len(folded) == 0 {
+			// The slot emptied: nothing recorded, its file is pruned below.
+			continue
+		}
+		file := shardFileName(v.bits, slot)
+		path := filepath.Join(v.shardDir, file)
+		data, sha, err := renderSlotFile(v, folded, fileKey)
+		if err != nil {
+			return nil, err
+		}
+		if st, ok := prev[slot]; ok && st.SHA256 == sha {
+			if _, err := os.Stat(path); err == nil {
+				newState[slot] = slotState{SHA256: sha, Count: len(folded)}
+				count += len(folded)
+				continue
+			}
+		}
+		if err := writeFileAtomic(path, data, v.temp); err != nil {
+			return nil, err
+		}
+		newState[slot] = slotState{SHA256: sha, Count: len(folded)}
+		count += len(folded)
+	}
+
+	entries, err := os.ReadDir(v.shardDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		slot, ok := parseShardFileName(e.Name(), v.bits)
+		if !ok {
+			continue
+		}
+		if _, occupied := newState[slot]; occupied {
+			continue
+		}
+		if err := os.Remove(filepath.Join(v.shardDir, e.Name())); err != nil {
+			return nil, fmt.Errorf("prune stale %s shard %q: %w", v.noun, e.Name(), err)
+		}
+	}
+
+	sd, err := json.Marshal(newState)
+	if err != nil {
+		return nil, fmt.Errorf("marshal %s shard state: %w", v.viewName, err)
+	}
+	if err := writeFileAtomic(v.state, sd, v.temp); err != nil {
+		return nil, err
+	}
+	m := ShardManifest{
+		Format:     v.format,
+		Height:     height,
+		TrieHeight: trieHeight,
+		TipHash:    tipHash,
+		Bits:       v.bits,
+		Count:      count,
+		Slots:      len(newState),
 	}
 	md, err := json.Marshal(m)
 	if err != nil {
@@ -383,26 +609,45 @@ func newSlotSet[T any](viewFn func(dir string) shardView, domain string, bits in
 }
 
 // Add folds rows into the set: rows are grouped by slot, each group joins the
-// slot's buffer, and every touched slot is re-sorted in less order with one row
-// kept per adjacent run of equal items -- the last row of the run wins, which is
-// the newest declaration once the sort orders height last. Rows added across
-// several calls end up in exactly the buffers one Add over their union would
-// produce. An empty add touches nothing.
+// slot's buffer through foldSlotRows -- sort under less with one row kept per
+// adjacent run of equal items, the last row of the run winning, which is the
+// newest declaration once the sort orders height last. Rows added across several
+// calls end up in exactly the buffers one Add over their union would produce.
+// An empty add touches nothing.
 func (s *SlotSet[T]) Add(rows []T) {
 	for slot, batch := range groupShards(rows, s.domain, s.bits, s.key) {
-		buf := append(s.slots[slot], batch...)
-		sort.Slice(buf, func(i, j int) bool { return s.less(buf[i], buf[j]) })
-		w := 0
-		for i := range buf {
-			if i+1 < len(buf) && s.same(buf[i], buf[i+1]) {
-				continue
-			}
-			buf[w] = buf[i]
-			w++
-		}
-		s.slots[slot] = buf[:w]
+		s.slots[slot] = foldSlotRows(s.slots[slot], batch, s.less, s.same)
 		s.dirty[slot] = true
 	}
+}
+
+// foldSlotRows merges existing rows with batch under the view's comparator and
+// equality, keeping one row per adjacent run of equal items -- the last of each
+// run wins, the newest declaration once the sort orders height last. It is the
+// single fold every writer path applies: the in-memory sets above, the full
+// rewrite commit, and the incremental merge commit all land on these bytes, so
+// their outputs match. When both sides are non-empty the result is a fresh
+// slice; existing alone is sorted in place, which callers own.
+func foldSlotRows[T any](existing, batch []T, less func(a, b T) bool, same func(a, b T) bool) []T {
+	rows := existing
+	if len(batch) > 0 {
+		rows = make([]T, 0, len(existing)+len(batch))
+		rows = append(rows, existing...)
+		rows = append(rows, batch...)
+	}
+	if len(rows) < 2 {
+		return rows
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return less(rows[i], rows[j]) })
+	w := 0
+	for i := range rows {
+		if i+1 < len(rows) && same(rows[i], rows[i+1]) {
+			continue
+		}
+		rows[w] = rows[i]
+		w++
+	}
+	return rows[:w]
 }
 
 // Write commits the set into dir bound to height, trieHeight, and tipHash
@@ -526,5 +771,95 @@ func writeFileAtomic(path string, data []byte, tempPattern string) error {
 		return err
 	}
 	ok = true
+	return nil
+}
+
+// StagingDir is where a refold stages one view's artifacts beside the live ones.
+// The fold writes there so readers keep resolving against the bound view until
+// the swap lands; the daemon removes the root before staging and after the swap.
+func StagingDir(dir, view string) string { return filepath.Join(dir, view+".refold-staging") }
+
+// SwapRefold moves a staged refold into the live position and keeps the previous
+// artifacts aside until every rename lands, so a failure restores what readers
+// were using instead of leaving a manifest bound to slots that are not there.
+// The slot directory moves first into its aside name, then the writer state, then
+// the manifest last; only after all three land is the previous generation removed.
+// A stale aside from an earlier interrupted swap is cleared before the move, so
+// one crash cannot block every later refold. A staged fold with no occupied slots
+// removes the live directory instead of staging one in.
+func SwapRefold(view, stagedRoot, liveDir string) error {
+	s := newShardScheme(view)
+	stagedShard, liveShard := filepath.Join(stagedRoot, s.dirName), filepath.Join(liveDir, s.dirName)
+	asideShard := liveShard + ".old"
+	liveState, liveManifest := filepath.Join(liveDir, s.stateName), filepath.Join(liveDir, s.manifestName)
+	stagedState, stagedManifest := filepath.Join(stagedRoot, s.stateName), filepath.Join(stagedRoot, s.manifestName)
+
+	if _, err := os.Stat(stagedShard); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("stat staged %s shards: %w", view, err)
+		}
+		if err := os.RemoveAll(liveShard); err != nil {
+			return fmt.Errorf("remove live %s shards: %w", view, err)
+		}
+		for _, p := range []string{liveState, liveManifest} {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove %s: %w", filepath.Base(p), err)
+			}
+		}
+		return nil
+	}
+
+	if err := os.RemoveAll(asideShard); err != nil {
+		return fmt.Errorf("clear previous %s shards aside: %w", view, err)
+	}
+	if _, err := os.Stat(liveShard); err == nil {
+		if err := os.Rename(liveShard, asideShard); err != nil {
+			return fmt.Errorf("move aside %s shards: %w", view, err)
+		}
+	}
+
+	// restore puts back what readers were using before this swap began.
+	restore := func() error {
+		_ = os.RemoveAll(liveShard) // best effort: the swap already failed
+		if _, err := os.Stat(asideShard); err == nil {
+			if rerr := os.Rename(asideShard, liveShard); rerr != nil {
+				return fmt.Errorf("restore %s shards: %w", view, rerr)
+			}
+		}
+		for _, old := range []string{liveState + ".old", liveManifest + ".old"} {
+			if _, err := os.Stat(old); err == nil {
+				_ = os.Rename(old, strings.TrimSuffix(old, ".old")) // best effort restore
+			}
+		}
+		return nil
+	}
+	fail := func(err error) error {
+		if rerr := restore(); rerr != nil {
+			return fmt.Errorf("%w; restore failed: %v", err, rerr)
+		}
+		return err
+	}
+
+	if err := os.Rename(stagedShard, liveShard); err != nil {
+		return fail(fmt.Errorf("stage in %s shards: %w", view, err))
+	}
+	for _, pair := range [][2]string{{stagedState, liveState}, {stagedManifest, liveManifest}} {
+		if _, err := os.Stat(pair[0]); err != nil {
+			continue
+		}
+		if _, err := os.Stat(pair[1]); err == nil {
+			if err := os.Rename(pair[1], pair[1]+".old"); err != nil {
+				return fail(fmt.Errorf("keep previous %s: %w", filepath.Base(pair[1]), err))
+			}
+		}
+		if err := os.Rename(pair[0], pair[1]); err != nil {
+			return fail(fmt.Errorf("stage in %s: %w", filepath.Base(pair[1]), err))
+		}
+	}
+
+	_ = os.RemoveAll(asideShard)
+	for _, p := range []string{liveState + ".old", liveManifest + ".old"} {
+		_ = os.Remove(p)
+	}
 	return nil
 }

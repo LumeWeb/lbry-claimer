@@ -285,3 +285,24 @@ func LookupChannel(dir, channelID string) ([]ChannelPointer, error) {
 func ChannelShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return channelShardView(dir).bound(height, trieHeight, tipHash)
 }
+
+// MergeChannelShards folds one range's verified channel pointer rows into the
+// sharded channel view in dir, bound to height, trieHeight, and tipHash. Only
+// the slots the rows touch are read back (verified against their own headers),
+// folded with the same invariant ChannelShardSet.Add applies -- channel, claim
+// id, height, one row per item at its newest declaration -- and rewritten;
+// untouched occupied slots keep their files and contribute their recorded counts
+// to the manifest. An empty rows slice touches nothing and rebinds the manifest.
+// A writer state that is missing over existing slot files, legacy-shaped, or
+// corrupt fails with ErrShardStateUnusable: only WriteChannelShards over the
+// full row set can vouch for those bytes.
+func MergeChannelShards(dir string, rows []ChannelPointer, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	key := func(p ChannelPointer) string { return p.Channel }
+	fold := func(existing, batch []ChannelPointer) []ChannelPointer {
+		return foldSlotRows(existing, batch, lessChannelPointer,
+			func(a, b ChannelPointer) bool { return a.Channel == b.Channel && a.ClaimID == b.ClaimID })
+	}
+	return mergeCommitShards(channelShardView(dir), rows, fold, height, trieHeight, tipHash, key, key)
+}
+
+// ResetChannelShardsShards removes the manifest, writer state, and slot directory so a

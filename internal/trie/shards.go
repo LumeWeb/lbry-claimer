@@ -4,6 +4,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"sort"
 )
 
 var winnersShardNames = newShardScheme("winners")
@@ -78,6 +79,65 @@ func WriteWinnersShards(dir string, winners map[string]Winner, height, trieHeigh
 // the given checkpoint state.
 func WinnersShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return winnersShardView(dir).bound(height, trieHeight, tipHash)
+}
+
+// WinnerDelta is one name's winner state after a range: Present true replaces the
+// name's row with Winner; Present false drops it (no active best claim at the
+// checkpoint anymore). MergeWinnersShards folds deltas into the shard set already
+// on disk, so a commit reads back only the slots the range touched instead of
+// holding every winner for the whole coverage.
+type WinnerDelta struct {
+	Name    string
+	Winner  Winner
+	Present bool
+}
+
+// MergeWinnersShards folds one range's winner deltas into the sharded winner
+// view in dir, bound to height, trieHeight, and tipHash. Only the slots the
+// deltas touch are read back (verified against their own headers), folded by
+// name, and rewritten; untouched occupied slots keep their files and contribute
+// their recorded counts to the manifest. Rows within a slot stay sorted by name,
+// matching winners.jsonl, which shares the ordering source. An empty delta map
+// touches nothing and rebinds the manifest. A writer state that is missing over
+// existing slot files, legacy-shaped, or corrupt fails with
+// ErrShardStateUnusable: only WriteWinnersShards over the full winner map can
+// vouch for those rows.
+func MergeWinnersShards(dir string, deltas map[string]WinnerDelta, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	names := make([]string, 0, len(deltas))
+	for name := range deltas {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	rows := make([]WinnerDelta, 0, len(names))
+	for _, name := range names {
+		rows = append(rows, deltas[name])
+	}
+	v := winnersShardView(dir)
+	fold := func(existing []Winner, batch []WinnerDelta) []Winner {
+		if len(batch) == 0 {
+			return existing
+		}
+		dropped := make(map[string]bool, len(batch))
+		for _, d := range batch {
+			dropped[d.Name] = true
+		}
+		out := make([]Winner, 0, len(existing)+len(batch))
+		for _, w := range existing {
+			if !dropped[w.Name] {
+				out = append(out, w)
+			}
+		}
+		for _, d := range batch {
+			if d.Present {
+				out = append(out, d.Winner)
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		return out
+	}
+	return mergeCommitShards[Winner, WinnerDelta](v, rows, fold, height, trieHeight, tipHash,
+		func(d WinnerDelta) string { return d.Name },
+		func(w Winner) string { return w.Name })
 }
 
 // LookupWinner reads the winner row for name from the sharded winner view in

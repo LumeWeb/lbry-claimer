@@ -1,6 +1,7 @@
 package trie
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -140,6 +141,97 @@ func writeEntitiesFile(dir string, rows []Entity, claimCount int, height, trieHe
 	}
 	if err := writeFileAtomic(EntitiesPath(dir), data, entitiesTempPattern); err != nil {
 		return nil, err
+	}
+	md, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("marshal entities manifest: %w", err)
+	}
+	if err := writeFileAtomic(EntitiesManifestPath(dir), md, entitiesTempPattern); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// WriteEntitiesFile derives entities.jsonl from the sharded entity view already
+// in dir, streaming its occupied slot files one at a time -- each verified
+// against its own header before its rows are trusted -- and emitting rows in
+// name order, so the whole file never lives in memory. Slot rows carry the same
+// grouped entities groupEntities produces, so the bytes are identical to
+// WriteEntities over the same coverage: rows sorted by name, claims by claim id,
+// records by height then tx id. It reads the counted writer state beside the
+// shards; a missing, legacy-shaped, or corrupt state fails with
+// ErrShardStateUnusable and the caller rebuilds the shards from verified coverage
+// first. The manifest is written last so it commits to the file's root.
+func WriteEntitiesFile(dir string, height, trieHeight int64, tipHash string) (*EntitiesManifest, error) {
+	v := entityShardView(dir)
+	prev, ok := loadShardStateEntries(v.state, v.bits)
+	if !ok {
+		if shardDirHasSlotFiles(v.shardDir, v.bits) {
+			return nil, fmt.Errorf("%w: entities writer state missing or legacy-shaped while slot files exist", ErrShardStateUnusable)
+		}
+		prev = map[int]slotState{}
+	}
+	occupied := make([]int, 0, len(prev))
+	for slot := range prev {
+		occupied = append(occupied, slot)
+	}
+	sort.Ints(occupied)
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	tmp, err := os.CreateTemp(dir, entitiesTempPattern)
+	if err != nil {
+		return nil, err
+	}
+	tmpName := tmp.Name()
+	// Exported artifacts are world-readable, matching writeFileAtomic's
+	// discipline; os.CreateTemp defaults to 0600.
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	h := sha256.New()
+	h.Write([]byte(entitiesDomain))
+	w := bufio.NewWriter(tmp)
+	nameCount, claimCount := 0, 0
+	err = streamMergeSlots[Entity](v, occupied, func(a, b Entity) bool { return a.Name < b.Name }, func(e Entity) error {
+		line, merr := json.Marshal(e)
+		if merr != nil {
+			return fmt.Errorf("marshal entity %q: %w", e.Name, merr)
+		}
+		line = append(line, '\n')
+		if _, werr := w.Write(line); werr != nil {
+			return werr
+		}
+		h.Write(line)
+		nameCount++
+		claimCount += len(e.Claims)
+		return nil
+	})
+	if ferr := w.Flush(); err == nil {
+		err = ferr
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+	if err := os.Rename(tmpName, EntitiesPath(dir)); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
+
+	m := EntitiesManifest{
+		Format:     EntitiesFormat,
+		Height:     height,
+		TrieHeight: trieHeight,
+		TipHash:    tipHash,
+		NameCount:  nameCount,
+		ClaimCount: claimCount,
+		Root:       hex.EncodeToString(h.Sum(nil)),
 	}
 	md, err := json.Marshal(m)
 	if err != nil {
