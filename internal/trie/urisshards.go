@@ -150,6 +150,24 @@ func UriShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return uriShardView(dir).bound(height, trieHeight, tipHash)
 }
 
+// MergeURIShards folds one range's uri pointer rows into the sharded uri view
+// in dir, bound to height, trieHeight, and tipHash. Only the slots the rows
+// touch are read back (verified against their own headers), folded with the same
+// invariant UriShardSet.Add applies -- uri, name, claim id, one row per item,
+// matched exactly as stored -- and rewritten; untouched occupied slots keep
+// their files and contribute their recorded counts to the manifest. An empty
+// rows slice touches nothing and rebinds the manifest. A writer state that is
+// missing over existing slot files, legacy-shaped, or corrupt fails with
+// ErrShardStateUnusable: only WriteURIShards over the full row set can vouch for
+// those bytes.
+func MergeURIShards(dir string, rows []UriPointer, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	key := func(p UriPointer) string { return p.URI }
+	fold := func(existing, batch []UriPointer) []UriPointer {
+		return foldSlotRows(existing, batch, lessUriPointer, func(a, b UriPointer) bool { return a == b })
+	}
+	return mergeCommitShards(uriShardView(dir), rows, fold, height, trieHeight, tipHash, key, key)
+}
+
 // LookupURI returns every pointer for a source url from the sharded uri view in
 // dir: the slot's rows whose uri matches exactly. Resolution runs through the
 // shared lookup in shardstore.go: the manifest, for format and bits, and the

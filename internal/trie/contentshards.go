@@ -151,6 +151,24 @@ func ContentShardsBound(dir string, height, trieHeight int64, tipHash string) bo
 	return contentShardView(dir).bound(height, trieHeight, tipHash)
 }
 
+// MergeContentShards folds one range's content pointer rows into the sharded
+// content view in dir, bound to height, trieHeight, and tipHash. Only the slots
+// the rows touch are read back (verified against their own headers), folded with
+// the same invariant ContentShardSet.Add applies -- hash, kind, name, claim id,
+// one row per item -- and rewritten; untouched occupied slots keep their files
+// and contribute their recorded counts to the manifest. An empty rows slice
+// touches nothing and rebinds the manifest. A writer state that is missing over
+// existing slot files, legacy-shaped, or corrupt fails with
+// ErrShardStateUnusable: only WriteContentShards over the full row set can vouch
+// for those bytes.
+func MergeContentShards(dir string, rows []ContentPointer, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	key := func(p ContentPointer) string { return p.Hash }
+	fold := func(existing, batch []ContentPointer) []ContentPointer {
+		return foldSlotRows(existing, batch, lessContentPointer, func(a, b ContentPointer) bool { return a == b })
+	}
+	return mergeCommitShards(contentShardView(dir), rows, fold, height, trieHeight, tipHash, key, key)
+}
+
 // LookupContent returns every pointer for a content hash from the sharded
 // content view in dir: the slot's rows whose hash matches, whichever kind or
 // claim declared them. Resolution runs through the shared lookup in shardstore.go:

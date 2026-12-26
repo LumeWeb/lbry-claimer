@@ -2,6 +2,7 @@ package trie
 
 import (
 	"path/filepath"
+	"sort"
 
 	"go.lumeweb.com/lbry-claimer/internal/chain"
 )
@@ -84,6 +85,155 @@ func writeEntityShardsFile(dir string, rows []Entity, height, trieHeight int64, 
 // the given checkpoint state.
 func EntityShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return entityShardView(dir).bound(height, trieHeight, tipHash)
+}
+
+// EntityUpdates folds one range's events into per-name record updates without
+// holding every row: creates and updates append their event under the name's
+// claim, and spends attach by claim id through owners. Owners gains the range's
+// creates and carries them across ranges, exactly as groupEntities' owner map
+// does over full coverage: a spend of a claim created in an earlier range still
+// resolves, and a spend of a claim this coverage never saw created is dropped.
+// The returned map feeds MergeEntityShards, whose fold produces the same rows
+// groupEntities would over the union of the ranges.
+func EntityUpdates(events []chain.Event, owners map[string]string) map[string]map[string][]chain.Event {
+	updates := make(map[string]map[string][]chain.Event)
+	for _, ev := range events {
+		switch ev.Op {
+		case opClaimName, opUpdateClaim:
+			if ev.Name == "" || ev.ClaimID == "" {
+				continue
+			}
+			byClaim, ok := updates[ev.Name]
+			if !ok {
+				byClaim = make(map[string][]chain.Event)
+				updates[ev.Name] = byClaim
+			}
+			byClaim[ev.ClaimID] = append(byClaim[ev.ClaimID], ev)
+			owners[ev.ClaimID] = ev.Name
+		case opClaimSpend:
+			if ev.ClaimID == "" {
+				continue // unresolved spend: nothing to attach it to
+			}
+			name, ok := owners[ev.ClaimID]
+			if !ok {
+				continue // spend of a claim this coverage never saw created
+			}
+			byClaim, ok := updates[name]
+			if !ok {
+				byClaim = make(map[string][]chain.Event)
+				updates[name] = byClaim
+			}
+			byClaim[ev.ClaimID] = append(byClaim[ev.ClaimID], ev)
+		}
+	}
+	return updates
+}
+
+// MergeEntityShards folds one range's per-name record updates into the sharded
+// entity view in dir, bound to height, trieHeight, and tipHash. Only the slots
+// the touched names hash to are read back (verified against their own headers);
+// each touched name's claims merge records in arrival order under the same
+// stable sort groupEntities applies -- height, then tx id -- claims stay sorted
+// by claim id, and every claim's winner flag is recomputed from winners so a
+// moved winner clears the old claim and flags the new one, exactly as a full
+// regroup does. Untouched occupied slots keep their files and contribute their
+// recorded counts to the manifest. An empty updates map touches nothing and
+// rebinds the manifest. A writer state that is missing over existing slot files,
+// legacy-shaped, or corrupt fails with ErrShardStateUnusable: only
+// WriteEntityShards over the full event set can vouch for those bytes.
+func MergeEntityShards(dir string, updates map[string]map[string][]chain.Event, winners map[string]Winner, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	names := make([]string, 0, len(updates))
+	for name := range updates {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	rows := make([]Entity, 0, len(names))
+	for _, name := range names {
+		byClaim := updates[name]
+		claimIDs := make([]string, 0, len(byClaim))
+		for id := range byClaim {
+			claimIDs = append(claimIDs, id)
+		}
+		sort.Strings(claimIDs)
+		e := Entity{Name: name}
+		for _, id := range claimIDs {
+			c := EntityClaim{ClaimID: id, Records: byClaim[id]}
+			if w, ok := winners[name]; ok && w.ClaimID == id {
+				c.Winner = true
+			}
+			e.Claims = append(e.Claims, c)
+		}
+		rows = append(rows, e)
+	}
+	v := entityShardView(dir)
+	fold := func(existing []Entity, batch []Entity) []Entity {
+		if len(batch) == 0 {
+			return existing
+		}
+		byName := make(map[string]int, len(existing)+len(batch))
+		out := existing
+		for i, e := range existing {
+			byName[e.Name] = i
+		}
+		for _, u := range batch {
+			i, ok := byName[u.Name]
+			if !ok {
+				out = append(out, Entity{Name: u.Name})
+				i = len(out) - 1
+				byName[u.Name] = i
+			}
+			row := &out[i]
+			for _, c := range u.Claims {
+				j := -1
+				for k := range row.Claims {
+					if row.Claims[k].ClaimID == c.ClaimID {
+						j = k
+						break
+					}
+				}
+				if j < 0 {
+					recs := make([]chain.Event, len(c.Records))
+					copy(recs, c.Records)
+					sort.SliceStable(recs, func(a, b int) bool {
+						if recs[a].Height != recs[b].Height {
+							return recs[a].Height < recs[b].Height
+						}
+						return recs[a].TxID < recs[b].TxID
+					})
+					row.Claims = append(row.Claims, EntityClaim{ClaimID: c.ClaimID, Records: recs})
+					continue
+				}
+				merged := make([]chain.Event, 0, len(row.Claims[j].Records)+len(c.Records))
+				merged = append(merged, row.Claims[j].Records...)
+				merged = append(merged, c.Records...)
+				sort.SliceStable(merged, func(a, b int) bool {
+					if merged[a].Height != merged[b].Height {
+						return merged[a].Height < merged[b].Height
+					}
+					return merged[a].TxID < merged[b].TxID
+				})
+				row.Claims[j].Records = merged
+			}
+			sort.SliceStable(row.Claims, func(a, b int) bool { return row.Claims[a].ClaimID < row.Claims[b].ClaimID })
+			// Recompute every claim's flag from the winners map: a moved winner must
+			// clear the old claim and flag the new one, exactly as a full regroup does.
+			for j := range row.Claims {
+				row.Claims[j].Winner = false
+			}
+			if w, ok := winners[u.Name]; ok {
+				for j := range row.Claims {
+					if row.Claims[j].ClaimID == w.ClaimID {
+						row.Claims[j].Winner = true
+					}
+				}
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+		return out
+	}
+	return mergeCommitShards[Entity, Entity](v, rows, fold, height, trieHeight, tipHash,
+		func(e Entity) string { return e.Name },
+		func(e Entity) string { return e.Name })
 }
 
 // LookupEntity reads the entity row for name from the sharded entity view in

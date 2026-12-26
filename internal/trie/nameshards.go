@@ -293,6 +293,279 @@ func WriteNameShards(dir string, events []chain.Event, height, trieHeight int64,
 	return s.Write(dir, height, trieHeight, tipHash)
 }
 
+// MergeNameShards folds rows into the name directory already on disk in dir,
+// bound to height, trieHeight, and tipHash. The layout is position-global, so a
+// fold re-packs every chunk from the first changed one; existing chunks stream
+// one at a time -- each verified against its own header -- and merge with the
+// batch under lessNamePointer, keeping the newest declaration per name and claim
+// id exactly as NameShardSet.Add folds them. Chunk files whose rendered bytes
+// hash to what the state records keep their file; chunks past the new count are
+// pruned. An empty rows slice rebinds the manifest from the directory's existing
+// manifest without touching chunks when one is readable; otherwise it repacks
+// what is on disk, so a commit with no new names never re-reads the directory.
+// A chunk that fails its header check, or one recorded occupied whose file is
+// gone, fails with ErrShardStateUnusable: only WriteNameShards over the full row
+// set can vouch for those bytes.
+func MergeNameShards(dir string, rows []NamePointer, height, trieHeight int64, tipHash string) (*NameShardsManifest, error) {
+	v := nameShardView(dir)
+	if err := os.MkdirAll(v.dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(v.shardDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	if len(rows) == 0 {
+		if md, err := os.ReadFile(v.manifest); err == nil {
+			var m NameShardsManifest
+			if json.Unmarshal(md, &m) == nil && m.Format == NameShardsFormat && m.Chunks >= 0 {
+				m.Height, m.TrieHeight, m.TipHash = height, trieHeight, tipHash
+				md, err := json.Marshal(m)
+				if err != nil {
+					return nil, fmt.Errorf("marshal name shards manifest: %w", err)
+				}
+				if err := writeFileAtomic(v.manifest, md, v.temp); err != nil {
+					return nil, err
+				}
+				return &m, nil
+			}
+		}
+		// No readable manifest to rebind: fall through and repack what is on disk.
+	}
+
+	prev := loadNameShardState(v.state)
+
+	entries, err := os.ReadDir(v.shardDir)
+	if err != nil {
+		return nil, err
+	}
+	onDisk := make([]int, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		idx, ok := parseNameChunkFileName(e.Name())
+		if !ok {
+			continue
+		}
+		onDisk = append(onDisk, idx)
+	}
+	sort.Ints(onDisk)
+
+	// Every chunk the state recorded occupied must still be on disk: a chunk that
+	// went missing is data loss the merge cannot paper over.
+	seen := make(map[int]bool, len(onDisk))
+	for _, idx := range onDisk {
+		seen[idx] = true
+	}
+	for file := range prev {
+		idx, ok := parseNameChunkFileName(file)
+		if !ok || seen[idx] {
+			continue
+		}
+		return nil, fmt.Errorf("%w: name chunk %s recorded occupied but missing", ErrShardStateUnusable, file)
+	}
+
+	// Batch: sorted and folded under the directory's invariant -- one row per name
+	// and claim id at its newest declaration.
+	batch := make([]NamePointer, len(rows))
+	copy(batch, rows)
+	sort.SliceStable(batch, func(i, j int) bool { return lessNamePointer(batch[i], batch[j]) })
+	w := 0
+	for i := range batch {
+		if i+1 < len(batch) && batch[i+1].Name == batch[i].Name && batch[i+1].ClaimID == batch[i].ClaimID {
+			continue
+		}
+		batch[w] = batch[i]
+		w++
+	}
+	batch = batch[:w]
+
+	state := make(map[string]string, len(onDisk)+len(batch))
+	var boundaries []string
+	count := 0
+	chunkNo := 0
+	var cur []NamePointer
+	curSize := 0
+
+	flush := func() error {
+		if len(cur) == 0 {
+			return nil
+		}
+		boundaries = append(boundaries, cur[0].Name)
+		file := nameChunkFileName(chunkNo)
+		path := filepath.Join(v.shardDir, file)
+		data, sha, err := renderSlotFile(v, cur, func(p NamePointer) string { return p.Name })
+		if err != nil {
+			return err
+		}
+		// A chunk whose bytes match what the state records keeps its file, tampered
+		// files included -- an unchanged repack never repairs them.
+		if old, ok := prev[file]; ok && old == sha {
+			if _, err := os.Stat(path); err == nil {
+				state[file] = sha
+				cur = nil
+				curSize = 0
+				chunkNo++
+				return nil
+			}
+		}
+		if err := writeFileAtomic(path, data, v.temp); err != nil {
+			return err
+		}
+		state[file] = sha
+		cur = nil
+		curSize = 0
+		chunkNo++
+		return nil
+	}
+
+	emit := func(row NamePointer) error {
+		line, err := json.Marshal(row)
+		if err != nil {
+			return fmt.Errorf("marshal name pointer %q: %w", row.Name, err)
+		}
+		n := len(line) + 1
+		if len(cur) > 0 && curSize+n > nameChunkSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		cur = append(cur, row)
+		curSize += n
+		count++
+		return nil
+	}
+
+	// Stream existing chunks in order against the batch: a two-way merge under the
+	// directory's total order, so memory stays bounded by one chunk plus the batch.
+	ci := 0
+	var chunkRows []NamePointer
+	cp := 0
+	loadChunk := func() error {
+		chunkRows = nil
+		cp = 0
+		if ci >= len(onDisk) {
+			return nil
+		}
+		idx := onDisk[ci]
+		ci++
+		file := nameChunkFileName(idx)
+		data, err := os.ReadFile(filepath.Join(v.shardDir, file))
+		if err != nil {
+			return fmt.Errorf("read name chunk %d: %w", idx, err)
+		}
+		rows, err := readSlotRows[NamePointer](v, file, data)
+		if err != nil {
+			return fmt.Errorf("%w: name chunk %q: %v", ErrShardStateUnusable, file, err)
+		}
+		chunkRows = rows
+		return nil
+	}
+	if err := loadChunk(); err != nil {
+		return nil, err
+	}
+	j := 0
+	for cp < len(chunkRows) || j < len(batch) {
+		if cp >= len(chunkRows) && ci < len(onDisk) {
+			if err := loadChunk(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		switch {
+		case cp >= len(chunkRows):
+			if err := emit(batch[j]); err != nil {
+				return nil, err
+			}
+			j++
+		case j >= len(batch):
+			if err := emit(chunkRows[cp]); err != nil {
+				return nil, err
+			}
+			cp++
+		default:
+			a, b := chunkRows[cp], batch[j]
+			switch {
+			case lessNamePointer(a, b):
+				if err := emit(a); err != nil {
+					return nil, err
+				}
+				cp++
+			case lessNamePointer(b, a):
+				if err := emit(b); err != nil {
+					return nil, err
+				}
+				j++
+			default:
+				// Same name and claim id: the newest declaration wins; equal heights
+				// are byte-identical rows.
+				if b.Height > a.Height {
+					if err := emit(b); err != nil {
+						return nil, err
+					}
+					j++
+				} else {
+					if err := emit(a); err != nil {
+						return nil, err
+					}
+					cp++
+				}
+			}
+		}
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+
+	// Prune chunks past the new count, exactly as NameShardSet.Write does: only
+	// files matching this writer's own naming are removed; temporary files and
+	// anything else in the directory are left alone.
+	entries, err = os.ReadDir(v.shardDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		idx, ok := parseNameChunkFileName(e.Name())
+		if !ok || idx < chunkNo {
+			continue
+		}
+		if err := os.Remove(filepath.Join(v.shardDir, e.Name())); err != nil {
+			return nil, fmt.Errorf("prune stale name chunk %q: %w", e.Name(), err)
+		}
+	}
+
+	sd, err := json.Marshal(state)
+	if err != nil {
+		return nil, fmt.Errorf("marshal name shard state: %w", err)
+	}
+	if err := writeFileAtomic(v.state, sd, v.temp); err != nil {
+		return nil, err
+	}
+
+	m := NameShardsManifest{
+		Format:     NameShardsFormat,
+		Height:     height,
+		TrieHeight: trieHeight,
+		TipHash:    tipHash,
+		ChunkSize:  nameChunkSize,
+		Chunks:     chunkNo,
+		Count:      count,
+		Boundaries: boundaries,
+	}
+	md, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("marshal name shards manifest: %w", err)
+	}
+	if err := writeFileAtomic(v.manifest, md, v.temp); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
 // packNameChunks walks the sorted rows into chunk files of at most nameChunkSize body
 // bytes each and returns the first name of every chunk as the boundary list. The first
 // row always opens a chunk even if it alone would exceed the limit; no single row

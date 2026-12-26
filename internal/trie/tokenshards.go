@@ -378,6 +378,36 @@ func TokenShardsBound(dir string, height, trieHeight int64, tipHash string) bool
 	return tokenShardView(dir).bound(height, trieHeight, tipHash)
 }
 
+// MergeTokenShards folds one range's token pointer rows into the sharded token
+// view in dir, bound to height, trieHeight, and tipHash. Only the slots the rows
+// touch are read back (verified against their own headers), folded exactly as
+// TokenShardSet.Add folds them -- sort under lessTokenPointer, collapse rows
+// sharing token, name, and claim id to the newest height, merge into the slot's
+// history by key, then enforce tokenRowCap -- and rewritten; untouched occupied
+// slots keep their files and contribute their recorded counts to the manifest.
+// An empty rows slice touches nothing and rebinds the manifest. A writer state
+// that is missing over existing slot files, legacy-shaped, or corrupt fails with
+// ErrShardStateUnusable: only WriteTokenShards over the full row set can vouch
+// for those bytes.
+func MergeTokenShards(dir string, rows []TokenPointer, height, trieHeight int64, tipHash string) (*ShardManifest, error) {
+	key := func(p TokenPointer) string { return p.Token }
+	fold := func(existing, batch []TokenPointer) []TokenPointer {
+		if len(batch) == 0 {
+			return existing
+		}
+		fresh := make([]TokenPointer, len(batch))
+		copy(fresh, batch)
+		sort.Slice(fresh, func(i, j int) bool { return lessTokenPointer(fresh[i], fresh[j]) })
+		fresh = foldTokenRows(fresh)
+		merged := mergeTokenBuffers(existing, fresh)
+		if len(merged) > tokenRowCap {
+			merged = capTokenRows(merged)
+		}
+		return merged
+	}
+	return mergeCommitShards(tokenShardView(dir), rows, fold, height, trieHeight, tipHash, key, key)
+}
+
 // LookupToken returns every pointer for a token from the sharded token view in
 // dir: the slot's rows whose token matches, whichever claim carried it. The query
 // is normalized the way tokenKeys stores keys -- lowercased and trimmed -- so a
