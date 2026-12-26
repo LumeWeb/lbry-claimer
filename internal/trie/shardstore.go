@@ -467,6 +467,15 @@ func mergeCommitShards[A, B any](v shardView, rows []B, fold func(existing []A, 
 		count += st.Count
 	}
 	for _, slot := range touched {
+		// A slot the state records occupied must still hold its file: a touched
+		// slot whose file is gone would fold from nothing and silently drop the
+		// rows recorded behind it.
+		if _, recorded := prev[slot]; recorded {
+			file := shardFileName(v.bits, slot)
+			if _, err := os.Stat(filepath.Join(v.shardDir, file)); err != nil {
+				return nil, fmt.Errorf("%w: %s slot %s recorded occupied but missing: %v", ErrShardStateUnusable, v.noun, file, err)
+			}
+		}
 		existing, err := loadSlotRowsFile[A](v, slot)
 		if err != nil {
 			return nil, err
@@ -485,6 +494,7 @@ func mergeCommitShards[A, B any](v shardView, rows []B, fold func(existing []A, 
 		if st, ok := prev[slot]; ok && st.SHA256 == sha {
 			if _, err := os.Stat(path); err == nil {
 				newState[slot] = slotState{SHA256: sha, Count: len(folded)}
+				count += len(folded)
 				continue
 			}
 		}

@@ -161,6 +161,12 @@ func WriteWinnersFile(dir string, height, trieHeight int64, tipHash string) (*Wi
 		return nil, err
 	}
 	tmpName := tmp.Name()
+	// Exported artifacts are world-readable, matching writeFileAtomic's
+	// discipline; os.CreateTemp defaults to 0600.
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
 	h := sha256.New()
 	h.Write([]byte(winnersDomain))
 	w := bufio.NewWriter(tmp)
@@ -185,12 +191,6 @@ func WriteWinnersFile(dir string, height, trieHeight int64, tipHash string) (*Wi
 		err = cerr
 	}
 	if err != nil {
-		_ = os.Remove(tmpName)
-		return nil, err
-	}
-	// Exported artifacts are world-readable, matching writeFileAtomic's discipline;
-	// os.CreateTemp defaults to 0600.
-	if err := tmp.Chmod(0o644); err != nil {
 		_ = os.Remove(tmpName)
 		return nil, err
 	}

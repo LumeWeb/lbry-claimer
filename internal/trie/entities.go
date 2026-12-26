@@ -185,6 +185,12 @@ func WriteEntitiesFile(dir string, height, trieHeight int64, tipHash string) (*E
 		return nil, err
 	}
 	tmpName := tmp.Name()
+	// Exported artifacts are world-readable, matching writeFileAtomic's
+	// discipline; os.CreateTemp defaults to 0600.
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return nil, err
+	}
 	h := sha256.New()
 	h.Write([]byte(entitiesDomain))
 	w := bufio.NewWriter(tmp)
@@ -210,12 +216,6 @@ func WriteEntitiesFile(dir string, height, trieHeight int64, tipHash string) (*E
 		err = cerr
 	}
 	if err != nil {
-		_ = os.Remove(tmpName)
-		return nil, err
-	}
-	// Exported artifacts are world-readable, matching writeFileAtomic's discipline;
-	// os.CreateTemp defaults to 0600.
-	if err := tmp.Chmod(0o644); err != nil {
 		_ = os.Remove(tmpName)
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package trie
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"sort"
 
@@ -203,9 +204,30 @@ func MergeEntityShards(dir string, updates map[string]map[string][]chain.Event, 
 					row.Claims = append(row.Claims, EntityClaim{ClaimID: c.ClaimID, Records: recs})
 					continue
 				}
+				// Skip records the claim already holds, keyed by their serialized
+				// scalars: a re-fold of a range whose history is on disk must leave
+				// the same bytes behind. Identity compares every field the view
+				// writes -- Value is excluded because the view never serializes it --
+				// and the verified log cannot hold one event twice for a claim, so
+				// this only ever drops what a fold placed there itself. Sorted ties
+				// keep arrival order exactly as a full regroup's stable sort does.
+				seen := make(map[string]struct{}, len(row.Claims[j].Records))
+				for _, r := range row.Claims[j].Records {
+					if key, err := json.Marshal(r); err == nil {
+						seen[string(key)] = struct{}{}
+					}
+				}
 				merged := make([]chain.Event, 0, len(row.Claims[j].Records)+len(c.Records))
 				merged = append(merged, row.Claims[j].Records...)
-				merged = append(merged, c.Records...)
+				for _, r := range c.Records {
+					if key, err := json.Marshal(r); err == nil {
+						if _, dup := seen[string(key)]; dup {
+							continue
+						}
+						seen[string(key)] = struct{}{}
+					}
+					merged = append(merged, r)
+				}
 				sort.SliceStable(merged, func(a, b int) bool {
 					if merged[a].Height != merged[b].Height {
 						return merged[a].Height < merged[b].Height

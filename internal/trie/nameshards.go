@@ -486,31 +486,35 @@ func MergeNameShards(dir string, rows []NamePointer, height, trieHeight int64, t
 			cp++
 		default:
 			a, b := chunkRows[cp], batch[j]
+			if a.Name == b.Name && a.ClaimID == b.ClaimID {
+				// Same name and claim id: the newest declaration wins, exactly as
+				// NameShardSet.Add folds it; equal heights are byte-identical rows.
+				// Each stream holds at most one row per group, so both leave the
+				// frontier and a re-fold never leaves a superseded row behind.
+				if b.Height >= a.Height {
+					if err := emit(b); err != nil {
+						return nil, err
+					}
+				} else {
+					if err := emit(a); err != nil {
+						return nil, err
+					}
+				}
+				j++
+				cp++
+				continue
+			}
 			switch {
 			case lessNamePointer(a, b):
 				if err := emit(a); err != nil {
 					return nil, err
 				}
 				cp++
-			case lessNamePointer(b, a):
+			default:
 				if err := emit(b); err != nil {
 					return nil, err
 				}
 				j++
-			default:
-				// Same name and claim id: the newest declaration wins; equal heights
-				// are byte-identical rows.
-				if b.Height > a.Height {
-					if err := emit(b); err != nil {
-						return nil, err
-					}
-					j++
-				} else {
-					if err := emit(a); err != nil {
-						return nil, err
-					}
-					cp++
-				}
 			}
 		}
 	}
