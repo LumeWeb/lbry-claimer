@@ -2,8 +2,6 @@ package trie
 
 import (
 	"encoding/json"
-	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 
@@ -282,15 +280,4 @@ func LookupEntity(dir, name string) (Entity, bool, error) {
 // directory, the manifest, and the writer state beside it. A rebuild that cannot
 // fold onto existing state starts from nothing so the next fold repacks the view
 // from verified coverage instead of inheriting a state it cannot vouch for.
-func ResetEntityShards(dir string) error {
-	v := entityShardView(dir)
-	if err := os.RemoveAll(v.shardDir); err != nil {
-		return fmt.Errorf("remove entity shard dir: %w", err)
-	}
-	for _, p := range []string{v.manifest, v.state} {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove %s: %w", filepath.Base(p), err)
-		}
-	}
-	return nil
-}
+func ResetEntityShards(dir string) error { return resetShardArtifacts(entityShardView(dir)) }

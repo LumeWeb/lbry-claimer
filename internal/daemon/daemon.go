@@ -1345,16 +1345,23 @@ func (r *Runner) mergeContentShards(rows []trie.ContentPointer, height int64, ti
 // shard state cannot vouch for the slots on disk; callers release it as soon as
 // the rewrite lands.
 func (r *Runner) rewriteContentShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
-	r.log.Warn("content shard state unusable; rewriting from verified coverage")
-	events, err := r.coverageEvents(ranges)
+	r.log.Warn("content shard state unusable; refolding from verified coverage")
+	dir := trie.Dir(r.cfg.Store.Dir)
+	if err := trie.ResetContentShards(dir); err != nil {
+		return nil, err
+	}
+	err := r.streamCoverage(ranges, true, func(rg scan.Range, ev []chain.Event) error {
+		_, merr := trie.MergeContentShards(dir, trie.ContentRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
 	if err != nil {
 		return nil, err
 	}
-	m, err := trie.WriteContentShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.MergeContentShards(dir, nil, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
-		return nil, fmt.Errorf("write content shards: %w", err)
+		return nil, fmt.Errorf("bind content shards: %w", err)
 	}
-	r.log.Info("content shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	r.log.Info("Content shards refolded", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
 
@@ -1425,16 +1432,23 @@ func (r *Runner) mergeTokenShards(rows []trie.TokenPointer, height int64, tipHas
 // state cannot vouch for the slots on disk; callers release it as soon as the
 // rewrite lands.
 func (r *Runner) rewriteTokenShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
-	r.log.Warn("token shard state unusable; rewriting from verified coverage")
-	events, err := r.coverageEvents(ranges)
+	r.log.Warn("token shard state unusable; refolding from verified coverage")
+	dir := trie.Dir(r.cfg.Store.Dir)
+	if err := trie.ResetTokenShards(dir); err != nil {
+		return nil, err
+	}
+	err := r.streamCoverage(ranges, true, func(rg scan.Range, ev []chain.Event) error {
+		_, merr := trie.MergeTokenShards(dir, trie.TokenRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
 	if err != nil {
 		return nil, err
 	}
-	m, err := trie.WriteTokenShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.MergeTokenShards(dir, nil, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
-		return nil, fmt.Errorf("write token shards: %w", err)
+		return nil, fmt.Errorf("bind token shards: %w", err)
 	}
-	r.log.Info("token shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	r.log.Info("Token shards refolded", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
 
@@ -1506,16 +1520,24 @@ func (r *Runner) mergeChannelShards(rows []trie.ChannelPointer, height int64, ti
 // shard state cannot vouch for the slots on disk; callers release it as soon as
 // the rewrite lands.
 func (r *Runner) rewriteChannelShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
-	r.log.Warn("channel shard state unusable; rewriting from verified coverage")
-	events, err := r.coverageEvents(ranges)
+	r.log.Warn("channel shard state unusable; refolding from verified coverage")
+	dir := trie.Dir(r.cfg.Store.Dir)
+	if err := trie.ResetChannelShards(dir); err != nil {
+		return nil, err
+	}
+	err := r.streamCoverage(ranges, true, func(rg scan.Range, ev []chain.Event) error {
+		rows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
+		_, merr := trie.MergeChannelShards(dir, rows, rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
 	if err != nil {
 		return nil, err
 	}
-	m, err := trie.WriteChannelShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.MergeChannelShards(dir, nil, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
-		return nil, fmt.Errorf("write channel shards: %w", err)
+		return nil, fmt.Errorf("bind channel shards: %w", err)
 	}
-	r.log.Info("channel shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	r.log.Info("Channel shards refolded", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
 
@@ -1586,16 +1608,23 @@ func (r *Runner) mergeNameShards(rows []trie.NamePointer, height int64, tipHash 
 // path that holds the whole event log in memory, and only when writer state cannot
 // vouch for the chunks on disk; callers release it as soon as the rewrite lands.
 func (r *Runner) rewriteNameShards(height int64, tipHash string, ranges []scan.Range) (*trie.NameShardsManifest, error) {
-	r.log.Warn("name shard state unusable; rewriting from verified coverage")
-	events, err := r.coverageEvents(ranges)
+	r.log.Warn("name shard state unusable; refolding from verified coverage")
+	dir := trie.Dir(r.cfg.Store.Dir)
+	if err := trie.ResetNameShards(dir); err != nil {
+		return nil, err
+	}
+	err := r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
+		_, merr := trie.MergeNameShards(dir, trie.NameRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
 	if err != nil {
 		return nil, err
 	}
-	m, err := trie.WriteNameShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.MergeNameShards(dir, nil, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
-		return nil, fmt.Errorf("write name shards: %w", err)
+		return nil, fmt.Errorf("bind name shards: %w", err)
 	}
-	r.log.Info("name shards written", zap.Int("rows", m.Count), zap.Int("chunks", m.Chunks), zap.Int64("height", m.Height))
+	r.log.Info("name shards refolded", zap.Int64("height", m.Height))
 	return m, nil
 }
 
@@ -1669,16 +1698,23 @@ func (r *Runner) mergeURIShards(rows []trie.UriPointer, height int64, tipHash st
 // cannot vouch for the slots on disk; callers release it as soon as the rewrite
 // lands.
 func (r *Runner) rewriteURIShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
-	r.log.Warn("uri shard state unusable; rewriting from verified coverage")
-	events, err := r.coverageEvents(ranges)
+	r.log.Warn("uri shard state unusable; refolding from verified coverage")
+	dir := trie.Dir(r.cfg.Store.Dir)
+	if err := trie.ResetURIShards(dir); err != nil {
+		return nil, err
+	}
+	err := r.streamCoverage(ranges, true, func(rg scan.Range, ev []chain.Event) error {
+		_, merr := trie.MergeURIShards(dir, trie.URIRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
 	if err != nil {
 		return nil, err
 	}
-	m, err := trie.WriteURIShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.MergeURIShards(dir, nil, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
-		return nil, fmt.Errorf("write uri shards: %w", err)
+		return nil, fmt.Errorf("bind uri shards: %w", err)
 	}
-	r.log.Info("uri shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	r.log.Info("URI shards refolded", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
 	return m, nil
 }
 

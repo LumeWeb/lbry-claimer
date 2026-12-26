@@ -720,3 +720,7 @@ func hasNamePrefix(name, lowerQuery string) bool {
 func NameShardsBound(dir string, height, trieHeight int64, tipHash string) bool {
 	return boundTriple(NameShardsManifestPath(dir), height, trieHeight, tipHash)
 }
+
+// ResetNameShards removes the manifest, writer state, and chunk directory so a
+// rebuild folds verified coverage from nothing.
+func ResetNameShards(dir string) error { return resetShardArtifacts(nameShardView(dir)) }

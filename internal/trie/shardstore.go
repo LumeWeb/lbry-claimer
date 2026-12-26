@@ -773,3 +773,20 @@ func writeFileAtomic(path string, data []byte, tempPattern string) error {
 	ok = true
 	return nil
 }
+
+// resetShardArtifacts removes every artifact one shard view owns, in the order
+// that cannot strand a reader: the manifest and the writer state beside it go
+// first so no bound manifest outlives the slots it vouches for, then the slot
+// directory. A crash or concurrent reader inside the window sees an unbound
+// view and repairs it at the next start instead of trusting absent slot files.
+func resetShardArtifacts(v shardView) error {
+	for _, p := range []string{v.manifest, v.state} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s: %w", filepath.Base(p), err)
+		}
+	}
+	if err := os.RemoveAll(v.shardDir); err != nil {
+		return fmt.Errorf("remove %s shard dir: %w", v.viewName, err)
+	}
+	return nil
+}

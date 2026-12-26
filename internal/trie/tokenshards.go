@@ -426,3 +426,7 @@ func LookupToken(dir, token string) ([]TokenPointer, error) {
 		return p.Token == k
 	})
 }
+
+// ResetTokenShardsShards removes the manifest, writer state, and slot directory so a
+// rebuild folds verified coverage from nothing.
+func ResetTokenShards(dir string) error { return resetShardArtifacts(tokenShardView(dir)) }
