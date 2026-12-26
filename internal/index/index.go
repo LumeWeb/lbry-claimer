@@ -123,11 +123,16 @@ func Update(dir string, events []chain.Event) (*Manifest, error) {
 		}
 	}
 
+	// Coverage grows: a fold extends the recorded span rather than replacing it,
+	// so the manifest keeps describing every event the views hold. A manifest with
+	// no events yet has no span to extend; this fold sets it.
 	from, to := prev.From, prev.To
 	if len(events) > 0 {
-		from, to = events[0].Height, events[0].Height
-		for _, ev := range events[1:] {
-			if ev.Height < from {
+		if prev.EventCount == 0 {
+			from, to = events[0].Height, events[0].Height
+		}
+		for _, ev := range events {
+			if prev.EventCount == 0 || ev.Height < from {
 				from = ev.Height
 			}
 			if ev.Height > to {
@@ -160,8 +165,9 @@ func Update(dir string, events []chain.Event) (*Manifest, error) {
 // returning the new View record. The old file streams in one event at a time; its
 // line count must equal the manifest's recorded count or the call fails with
 // ErrRebuildRequired -- a truncated or tampered view is never trusted. The merge
-// order matches Build: ties keep the older arrival first, so the bytes equal what
-// Build writes over the whole log. The new file is written through a temp file
+// keeps every row, including rows tied under the view's order: Build's stable
+// sort writes both tied rows in arrival order, and the old file arrived before
+// this batch, so the bytes equal what Build writes over the whole log. The new file is written through a temp file
 // with its domain root hashed as it streams, then renamed, so a crash leaves the
 // old views behind a stale manifest rather than a half-written set.
 func updateView(dir string, spec viewSpec, old View, events []chain.Event) (View, error) {
@@ -209,47 +215,92 @@ func updateView(dir string, spec viewSpec, old View, events []chain.Event) (View
 	}
 
 	count, i, j := 0, 0, 0
+
+	writeEv := func(ev chain.Event) error {
+		line, err := json.Marshal(ev)
+		if err != nil {
+			return fmt.Errorf("index: marshal event: %w", err)
+		}
+		line = append(line, '\n')
+		if _, err := w.Write(line); err != nil {
+			return fmt.Errorf("index: write %s: %w", tmpPath, err)
+		}
+		h.Write(line)
+		count++
+		return nil
+	}
+
+	// held is an old row read but not yet emitted: it sorts after the batch row
+	// at the head, so the batch row goes first and held waits for the next
+	// comparison. Emitting held right behind that batch row would break global
+	// order whenever later batch rows sort before held.
+	var held chain.Event
+	haveHeld := false
+
 	for i < old.Count || j < len(batch) {
-		var ev chain.Event
 		switch {
-		case i >= old.Count:
-			ev = batch[j]
-			j++
+		case haveHeld && (j >= len(batch) || !spec.less(batch[j], held)):
+			// held sorts first -- ties keep the older arrival -- or the batch is done.
+			if err := writeEv(held); err != nil {
+				return View{}, err
+			}
+			haveHeld = false
 		case j >= len(batch):
 			o, err := takeOld()
 			if err != nil {
 				return View{}, err
 			}
 			i++
-			ev = o
-		default:
-			o, err := takeOld()
-			if err != nil {
+			if err := writeEv(o); err != nil {
 				return View{}, err
 			}
-			i++
+		case i >= old.Count:
+			if err := writeEv(batch[j]); err != nil {
+				return View{}, err
+			}
+			j++
+		default:
+			if !haveHeld {
+				o, err := takeOld()
+				if err != nil {
+					return View{}, err
+				}
+				i++
+				held = o
+				haveHeld = true
+			}
 			b := batch[j]
 			switch {
-			case spec.less(o, b):
-				ev = o
-			case spec.less(b, o):
-				ev = b
+			case spec.less(held, b):
+				if err := writeEv(held); err != nil {
+					return View{}, err
+				}
+				haveHeld = false
+			case spec.less(b, held):
+				// The batch row sorts first; held stays for the next comparison.
+				if err := writeEv(b); err != nil {
+					return View{}, err
+				}
 				j++
 			default:
-				// Tie: the older arrival (the old file) wins, matching Build's stable sort.
-				ev = o
+				// Tie under the view's order: Build's stable sort keeps both rows
+				// in arrival order, and the old file arrived before this batch.
+				if err := writeEv(held); err != nil {
+					return View{}, err
+				}
+				if err := writeEv(b); err != nil {
+					return View{}, err
+				}
+				j++
+				haveHeld = false
 			}
 		}
-		line, err := json.Marshal(ev)
-		if err != nil {
-			return View{}, fmt.Errorf("index: marshal event: %w", err)
+	}
+	if haveHeld {
+		// The batch ran out with held still pending; it belongs at the end.
+		if err := writeEv(held); err != nil {
+			return View{}, err
 		}
-		line = append(line, '\n')
-		if _, err := w.Write(line); err != nil {
-			return View{}, fmt.Errorf("index: write %s: %w", tmpPath, err)
-		}
-		h.Write(line)
-		count++
 	}
 	// The old file must hold exactly the recorded count; rows beyond it mean the
 	// manifest lies about what the view holds.
