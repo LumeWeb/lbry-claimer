@@ -279,5 +279,3 @@ func LookupEntity(dir, name string) (Entity, bool, error) {
 // ResetEntityShards removes every artifact the entity shard view owns: the slot
 // directory, the manifest, and the writer state beside it. A rebuild that cannot
 // fold onto existing state starts from nothing so the next fold repacks the view
-// from verified coverage instead of inheriting a state it cannot vouch for.
-func ResetEntityShards(dir string) error { return resetShardArtifacts(entityShardView(dir)) }

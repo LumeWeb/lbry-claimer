@@ -187,5 +187,3 @@ func LookupURI(dir, uri string) ([]UriPointer, error) {
 }
 
 // ResetURIShardsShards removes the manifest, writer state, and slot directory so a
-// rebuild folds verified coverage from nothing.
-func ResetURIShards(dir string) error { return resetShardArtifacts(uriShardView(dir)) }

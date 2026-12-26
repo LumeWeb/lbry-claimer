@@ -186,5 +186,3 @@ func LookupContent(dir, hash string) ([]ContentPointer, error) {
 }
 
 // ResetContentShardsShards removes the manifest, writer state, and slot directory so a
-// rebuild folds verified coverage from nothing.
-func ResetContentShards(dir string) error { return resetShardArtifacts(contentShardView(dir)) }

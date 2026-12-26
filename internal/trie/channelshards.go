@@ -306,5 +306,3 @@ func MergeChannelShards(dir string, rows []ChannelPointer, height, trieHeight in
 }
 
 // ResetChannelShardsShards removes the manifest, writer state, and slot directory so a
-// rebuild folds verified coverage from nothing.
-func ResetChannelShards(dir string) error { return resetShardArtifacts(channelShardView(dir)) }

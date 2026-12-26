@@ -722,5 +722,3 @@ func NameShardsBound(dir string, height, trieHeight int64, tipHash string) bool 
 }
 
 // ResetNameShards removes the manifest, writer state, and chunk directory so a
-// rebuild folds verified coverage from nothing.
-func ResetNameShards(dir string) error { return resetShardArtifacts(nameShardView(dir)) }

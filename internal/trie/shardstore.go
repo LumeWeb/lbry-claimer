@@ -774,19 +774,50 @@ func writeFileAtomic(path string, data []byte, tempPattern string) error {
 	return nil
 }
 
-// resetShardArtifacts removes every artifact one shard view owns, in the order
-// that cannot strand a reader: the manifest and the writer state beside it go
-// first so no bound manifest outlives the slots it vouches for, then the slot
-// directory. A crash or concurrent reader inside the window sees an unbound
-// view and repairs it at the next start instead of trusting absent slot files.
-func resetShardArtifacts(v shardView) error {
-	for _, p := range []string{v.manifest, v.state} {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove %s: %w", filepath.Base(p), err)
+// StagingDir is where a refold stages one view's artifacts beside the live ones.
+// The fold writes there so readers keep resolving against the bound view until
+// the swap lands; the daemon removes the root before staging and after the swap.
+func StagingDir(dir, view string) string { return filepath.Join(dir, view+".refold-staging") }
+
+// SwapRefold moves a staged refold into the live position: the slot directory
+// goes first, then the writer state, then the manifest last, so a bound manifest
+// never precedes the slots it vouches for by more than the rename itself. The
+// previous slot directory is moved aside and removed once the staged one is in
+// place; a staged fold with no occupied slots removes the live directory instead.
+func SwapRefold(view, stagedRoot, liveDir string) error {
+	s := newShardScheme(view)
+	stagedShard, liveShard := filepath.Join(stagedRoot, s.dirName), filepath.Join(liveDir, s.dirName)
+	if _, err := os.Stat(stagedShard); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("stat staged %s shards: %w", view, err)
+		}
+		if err := os.RemoveAll(liveShard); err != nil {
+			return fmt.Errorf("remove live %s shards: %w", view, err)
+		}
+	} else {
+		aside := liveShard + ".old"
+		if _, err := os.Stat(liveShard); err == nil {
+			if err := os.Rename(liveShard, aside); err != nil {
+				return fmt.Errorf("move aside %s shards: %w", view, err)
+			}
+		}
+		if err := os.Rename(stagedShard, liveShard); err != nil {
+			return fmt.Errorf("stage in %s shards: %w", view, err)
+		}
+		if err := os.RemoveAll(aside); err != nil {
+			return fmt.Errorf("remove previous %s shards: %w", view, err)
 		}
 	}
-	if err := os.RemoveAll(v.shardDir); err != nil {
-		return fmt.Errorf("remove %s shard dir: %w", v.viewName, err)
+	for _, pair := range [][2]string{
+		{filepath.Join(stagedRoot, s.stateName), filepath.Join(liveDir, s.stateName)},
+		{filepath.Join(stagedRoot, s.manifestName), filepath.Join(liveDir, s.manifestName)},
+	} {
+		if _, err := os.Stat(pair[0]); err != nil {
+			continue
+		}
+		if err := os.Rename(pair[0], pair[1]); err != nil {
+			return fmt.Errorf("stage in %s: %w", filepath.Base(pair[1]), err)
+		}
 	}
 	return nil
 }
