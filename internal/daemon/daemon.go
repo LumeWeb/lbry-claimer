@@ -1147,8 +1147,20 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 	}
 	// Rebind the manifest to the checkpoint state: the folds above bound it range
 	// by range; the empty fold touches no slots and writes the final binding.
-	_, err = trie.MergeEntityShards(dir, nil, r.winners, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
-	return err
+	if _, err := trie.MergeEntityShards(dir, nil, r.winners, last.To, int64(r.ct.Height()), last.Manifest.TipHash); err != nil {
+		// The trailing rebind touches no slots; a state it cannot vouch for is
+		// rebuilt over verified coverage rather than aborting startup.
+		if !errors.Is(err, trie.ErrShardStateUnusable) {
+			return err
+		}
+		events, rerr := r.coverageEvents(ranges)
+		if rerr != nil {
+			return rerr
+		}
+		_, werr := trie.WriteEntityShards(dir, events, r.winners, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
+		return werr
+	}
+	return nil
 }
 
 // reconcileEntities makes the entities file match the trie state on disk before
@@ -1290,8 +1302,16 @@ func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 	if err != nil {
 		return err
 	}
-	_, err = trie.MergeContentShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
-	return err
+	if _, err := trie.MergeContentShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash); err != nil {
+		// The trailing rebind touches no slots; a state it cannot vouch for is
+		// rebuilt over verified coverage rather than aborting startup.
+		if !errors.Is(err, trie.ErrShardStateUnusable) {
+			return err
+		}
+		_, werr := r.rewriteContentShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	return nil
 }
 
 // mergeContentShards folds this range's content pointer rows into the slots they
@@ -1362,8 +1382,16 @@ func (r *Runner) reconcileTokenShards(ranges []scan.Range) error {
 	if err != nil {
 		return err
 	}
-	_, err = trie.MergeTokenShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
-	return err
+	if _, err := trie.MergeTokenShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash); err != nil {
+		// The trailing rebind touches no slots; a state it cannot vouch for is
+		// rebuilt over verified coverage rather than aborting startup.
+		if !errors.Is(err, trie.ErrShardStateUnusable) {
+			return err
+		}
+		_, werr := r.rewriteTokenShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	return nil
 }
 
 // mergeTokenShards folds this range's token pointer rows into the slots they
@@ -1435,8 +1463,16 @@ func (r *Runner) reconcileChannelShards(ranges []scan.Range) error {
 	if err != nil {
 		return err
 	}
-	_, err = trie.MergeChannelShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
-	return err
+	if _, err := trie.MergeChannelShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash); err != nil {
+		// The trailing rebind touches no slots; a state it cannot vouch for is
+		// rebuilt over verified coverage rather than aborting startup.
+		if !errors.Is(err, trie.ErrShardStateUnusable) {
+			return err
+		}
+		_, werr := r.rewriteChannelShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	return nil
 }
 
 // mergeChannelShards folds this range's verified channel rows into the slots they
@@ -1507,8 +1543,16 @@ func (r *Runner) reconcileNameShards(ranges []scan.Range) error {
 	if err != nil {
 		return err
 	}
-	_, err = trie.MergeNameShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
-	return err
+	if _, err := trie.MergeNameShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash); err != nil {
+		// The trailing fold rebinds with no rows; a state it cannot vouch for is
+		// rebuilt over verified coverage rather than aborting startup.
+		if !errors.Is(err, trie.ErrShardStateUnusable) {
+			return err
+		}
+		_, werr := r.rewriteNameShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	return nil
 }
 
 // mergeNameShards folds this range's directory rows into the position-global
@@ -1582,8 +1626,16 @@ func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
 	if err != nil {
 		return err
 	}
-	_, err = trie.MergeURIShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
-	return err
+	if _, err := trie.MergeURIShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash); err != nil {
+		// The trailing rebind touches no slots; a state it cannot vouch for is
+		// rebuilt over verified coverage rather than aborting startup.
+		if !errors.Is(err, trie.ErrShardStateUnusable) {
+			return err
+		}
+		_, werr := r.rewriteURIShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	return nil
 }
 
 // mergeURIShards folds this range's uri pointer rows into the slots they touch;
