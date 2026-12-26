@@ -1135,12 +1135,7 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 		return merr
 	})
 	if errors.Is(err, trie.ErrShardStateUnusable) {
-		events, rerr := r.coverageEvents(ranges)
-		if rerr != nil {
-			return rerr
-		}
-		_, werr := trie.WriteEntityShards(dir, events, r.winners, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
-		return werr
+		return r.refoldEntityShards(ranges)
 	}
 	if err != nil {
 		return err
@@ -1153,14 +1148,25 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 		if !errors.Is(err, trie.ErrShardStateUnusable) {
 			return err
 		}
-		events, rerr := r.coverageEvents(ranges)
-		if rerr != nil {
-			return rerr
-		}
-		_, werr := trie.WriteEntityShards(dir, events, r.winners, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
-		return werr
+		return r.refoldEntityShards(ranges)
 	}
 	return nil
+}
+
+// refoldEntityShards rebuilds the entity shard view from verified coverage
+// without materialising every event: the view's artifacts are removed and each
+// range folds through the merge entry point one at a time, so the fold stays
+// bounded by the slots a range touches.
+func (r *Runner) refoldEntityShards(ranges []scan.Range) error {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	if err := trie.ResetEntityShards(dir); err != nil {
+		return err
+	}
+	return r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
+		updates := trie.EntityUpdates(ev, r.entityOwners)
+		_, merr := trie.MergeEntityShards(dir, updates, r.winners, rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
 }
 
 // reconcileEntities makes the entities file match the trie state on disk before
