@@ -4,11 +4,14 @@
 package index
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -62,6 +65,208 @@ type Manifest struct {
 	To         int64  `json:"to"`
 	EventCount int    `json:"event_count"`
 	Views      []View `json:"views"`
+}
+
+// ErrRebuildRequired marks an index state the incremental Update path cannot
+// vouch for: a missing, malformed, or format-mismatched manifest, a missing view
+// file, rows that fail to decode, or a view whose line count disagrees with its
+// recorded count. Callers rebuild from verified coverage instead; the fallback
+// costs one rewrite and never correctness.
+var ErrRebuildRequired = errors.New("index rebuild required")
+
+// viewSpec describes one index view: its identity on disk, placement domain,
+// which events it keeps, and its total order.
+type viewSpec struct {
+	id     string
+	file   string
+	domain string
+	keep   func(chain.Event) bool
+	less   func(a, b chain.Event) bool
+}
+
+var viewSpecs = []viewSpec{
+	{id: "name", file: nameFile, domain: nameDomain, keep: func(ev chain.Event) bool { return ev.Name != "" }, less: lessByName},
+	{id: "claim_id", file: claimIDFile, domain: claimIDDomain, keep: func(ev chain.Event) bool { return ev.ClaimID != "" }, less: lessByClaimID},
+	{id: "tx", file: txFile, domain: txDomain, keep: func(chain.Event) bool { return true }, less: lessByTx},
+}
+
+// Update folds events into the index views already in dir, bound to the new
+// coverage: each view file streams in one row at a time -- its line count
+// verified against the manifest's record -- merges with the range's rows under
+// the view's order (ties keeping the older arrival first, exactly as Build's
+// stable sort does over the whole log), and writes back through a temp file.
+// The manifest is written last, so a bound manifest always has its views behind
+// it. With no readable manifest the call falls back to Build over these events,
+// which is what a cold start needs. Any state Update cannot vouch for fails with
+// ErrRebuildRequired before the manifest is rebound.
+func Update(dir string, events []chain.Event) (*Manifest, error) {
+	md, err := os.ReadFile(ManifestPath(dir))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("index: read manifest: %w", err)
+		}
+		// No manifest yet: a cold build over these events is the same bytes Build
+		// would write for them.
+		return Build(dir, events)
+	}
+	var prev Manifest
+	if err := json.Unmarshal(md, &prev); err != nil || prev.Format != Format {
+		return nil, fmt.Errorf("%w: index manifest missing or malformed", ErrRebuildRequired)
+	}
+	viewsByID := make(map[string]View, len(prev.Views))
+	for _, v := range prev.Views {
+		viewsByID[v.ID] = v
+	}
+	for _, spec := range viewSpecs {
+		if _, ok := viewsByID[spec.id]; !ok {
+			return nil, fmt.Errorf("%w: index manifest records no %s view", ErrRebuildRequired, spec.id)
+		}
+	}
+
+	from, to := prev.From, prev.To
+	if len(events) > 0 {
+		from, to = events[0].Height, events[0].Height
+		for _, ev := range events[1:] {
+			if ev.Height < from {
+				from = ev.Height
+			}
+			if ev.Height > to {
+				to = ev.Height
+			}
+		}
+	}
+
+	nextViews := make([]View, 0, len(viewSpecs))
+	for _, spec := range viewSpecs {
+		view, err := updateView(dir, spec, viewsByID[spec.id], events)
+		if err != nil {
+			return nil, err
+		}
+		nextViews = append(nextViews, view)
+	}
+
+	manifest := Manifest{Format: Format, From: from, To: to, EventCount: prev.EventCount + len(events), Views: nextViews}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, fmt.Errorf("index: marshal manifest: %w", err)
+	}
+	if err := writeAtomic(ManifestPath(dir), data); err != nil {
+		return nil, err
+	}
+	return &manifest, nil
+}
+
+// updateView merges events into one view file already in dir and writes it back,
+// returning the new View record. The old file streams in one event at a time; its
+// line count must equal the manifest's recorded count or the call fails with
+// ErrRebuildRequired -- a truncated or tampered view is never trusted. The merge
+// order matches Build: ties keep the older arrival first, so the bytes equal what
+// Build writes over the whole log. The new file is written through a temp file
+// with its domain root hashed as it streams, then renamed, so a crash leaves the
+// old views behind a stale manifest rather than a half-written set.
+func updateView(dir string, spec viewSpec, old View, events []chain.Event) (View, error) {
+	batch := make([]chain.Event, 0, len(events))
+	for _, ev := range events {
+		if spec.keep(ev) {
+			batch = append(batch, ev)
+		}
+	}
+	sort.SliceStable(batch, func(a, b int) bool { return spec.less(batch[a], batch[b]) })
+
+	path := filepath.Join(dir, spec.file)
+	f, err := os.Open(path)
+	if err != nil {
+		return View{}, fmt.Errorf("%w: index view %s missing or unreadable: %v", ErrRebuildRequired, spec.file, err)
+	}
+	tmpPath := path + ".tmp"
+	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		_ = f.Close()
+		return View{}, fmt.Errorf("index: write %s: %w", tmpPath, err)
+	}
+	ok := false
+	defer func() {
+		_ = f.Close()
+		_ = tmp.Close()
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	h := sha256.New()
+	h.Write([]byte(spec.domain))
+	w := bufio.NewWriter(tmp)
+	dec := json.NewDecoder(bufio.NewReader(f))
+	takeOld := func() (chain.Event, error) {
+		var ev chain.Event
+		if err := dec.Decode(&ev); err != nil {
+			if errors.Is(err, io.EOF) {
+				return ev, fmt.Errorf("%w: index view %s holds fewer rows than its manifest records", ErrRebuildRequired, spec.file)
+			}
+			return ev, fmt.Errorf("%w: index view %s row decode failed: %v", ErrRebuildRequired, spec.file, err)
+		}
+		return ev, nil
+	}
+
+	count, i, j := 0, 0, 0
+	for i < old.Count || j < len(batch) {
+		var ev chain.Event
+		switch {
+		case i >= old.Count:
+			ev = batch[j]
+			j++
+		case j >= len(batch):
+			o, err := takeOld()
+			if err != nil {
+				return View{}, err
+			}
+			i++
+			ev = o
+		default:
+			o, err := takeOld()
+			if err != nil {
+				return View{}, err
+			}
+			i++
+			b := batch[j]
+			switch {
+			case spec.less(o, b):
+				ev = o
+			case spec.less(b, o):
+				ev = b
+				j++
+			default:
+				// Tie: the older arrival (the old file) wins, matching Build's stable sort.
+				ev = o
+			}
+		}
+		line, err := json.Marshal(ev)
+		if err != nil {
+			return View{}, fmt.Errorf("index: marshal event: %w", err)
+		}
+		line = append(line, '\n')
+		if _, err := w.Write(line); err != nil {
+			return View{}, fmt.Errorf("index: write %s: %w", tmpPath, err)
+		}
+		h.Write(line)
+		count++
+	}
+	// The old file must hold exactly the recorded count; rows beyond it mean the
+	// manifest lies about what the view holds.
+	if dec.More() {
+		return View{}, fmt.Errorf("%w: index view %s holds more rows than its manifest records", ErrRebuildRequired, spec.file)
+	}
+	if err := w.Flush(); err != nil {
+		return View{}, fmt.Errorf("index: write %s: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return View{}, fmt.Errorf("index: close %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return View{}, fmt.Errorf("index: rename to %s: %w", path, err)
+	}
+	ok = true
+	return View{ID: spec.id, File: spec.file, Count: count, Root: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
 // Build writes the name, claim_id, and tx views and the index manifest into
