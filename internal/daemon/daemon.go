@@ -1568,7 +1568,10 @@ func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
 	r.log.Warn("uri shards state unusable; rebuilding from verified coverage")
 
 	last := ranges[len(ranges)-1]
-	err := r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
+	// URI rows derive from the raw claim values, so the stream must refill them;
+	// without values every range contributes zero rows and the rebind binds an
+	// empty view over real coverage.
+	err := r.streamCoverage(ranges, true, func(rg scan.Range, ev []chain.Event) error {
 		_, merr := trie.MergeURIShards(dir, trie.URIRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
 		return merr
 	})
