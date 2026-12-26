@@ -129,10 +129,13 @@ func Update(dir string, events []chain.Event) (*Manifest, error) {
 	from, to := prev.From, prev.To
 	if len(events) > 0 {
 		if prev.EventCount == 0 {
+			// A manifest with no events has no span to extend; seed it with the
+			// first event so the loop below only widens it, never overwrites the
+			// minimum with whatever height comes last.
 			from, to = events[0].Height, events[0].Height
 		}
 		for _, ev := range events {
-			if prev.EventCount == 0 || ev.Height < from {
+			if ev.Height < from {
 				from = ev.Height
 			}
 			if ev.Height > to {
