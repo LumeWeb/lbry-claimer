@@ -32,6 +32,12 @@ import (
 // failure is fatal to the run instead of retried: see the commit loop there.
 var errTrieCommit = errors.New("trie commit failed")
 
+// errIndexCommit marks a failed incremental index fold in step. The index views
+// may be ahead of their manifest after a partial fold, and only the start-up
+// rebuild can vouch for the coverage again, so the run stops instead of retrying;
+// the next start's seed path rebuilds the index before the loop resumes.
+var errIndexCommit = errors.New("index commit failed")
+
 // Runner owns the loop. It is safe to run once; it is not safe to run twice
 // at the same time against the same output directory.
 type Runner struct {
@@ -39,44 +45,20 @@ type Runner struct {
 	log  *zap.Logger
 	src  source.BlockSource
 	scan *scan.Scanner
-	// events is the verified coverage below next, held for the index rewrite.
-	// It carries no raw values: content rows are derived per range from
-	// values.bin at seed and view time.
-	events []chain.Event
 	// written holds the ranges committed during this run. A failed attempt can
 	// consume spend state for claims those ranges created, and they exist on
 	// disk but not in the startup range list, so reseeding must include them.
 	written     []scan.Range
 	lastTipHash string
-	// contentShards accumulates the decoded pointer rows per slot over every
-	// verified event: startup seeds it from the coverage and each range adds only
-	// that range's rows, so a checkpoint commits only the slots those rows touch
-	// instead of re-processing the whole view.
-	contentShards *trie.ContentShardSet
-	// tokenShards accumulates the decoded token pointer rows per slot over every
-	// verified event: startup seeds it from the coverage and each range adds only
-	// that range's rows, so a checkpoint commits only the slots those rows touch
-	// instead of re-processing the whole view.
-	tokenShards *trie.TokenShardSet
-	// channelShards accumulates the verified item rows per slot over every
-	// verified event: startup seeds it from the coverage and each range adds only
-	// that range's verified rows, so a checkpoint commits only the slots those
-	// rows touch. Only the signed era carries a channel linkage; earlier eras add
-	// nothing.
-	channelShards *trie.ChannelShardSet
 	// channelKeys maps each certificate claim's display id to the keys it has
 	// published, in arrival order, gathered from every verified event so an item
 	// signed by a certificate claimed in an earlier range still verifies.
 	channelKeys map[string][]trie.ChannelKey
-	// nameShards accumulates the directory rows over every verified event: startup
-	// seeds it from the coverage and each range adds only that range's rows. The
-	// layout is position-global, so a checkpoint commits the directory bound to its
-	// state, skipping chunk files whose bytes are unchanged.
-	nameShards *trie.NameShardSet
-	// uriShards accumulates the uri pointer rows over every verified event: startup
-	// seeds it from the coverage and each range adds only that range's rows. The url
-	// is opaque -- stored exactly as decoded, matched exactly on lookup.
-	uriShards *trie.UriShardSet
+	// entityOwners maps each claim id seen created to the name it belongs to,
+	// carried across ranges so a spend of a claim created in an earlier range
+	// still attaches to that name's entity row. It grows with claims, not with
+	// events: one small string pair per claim ever seen.
+	entityOwners map[string]string
 	// ct is the claim trie committed to after each range; ext tracks the
 	// unspent claim outputs its extractor needs across restarts. Both are set
 	// by openTrie before the scan loop starts.
@@ -180,10 +162,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.reconcileWinnersShards(ranges); err != nil {
 		return err
 	}
-	if err := r.reconcileEntities(ranges); err != nil {
+	// The flat winners file derives from the shard files just reconciled, so it
+	// runs after them.
+	if err := r.reconcileWinnersFile(ranges); err != nil {
 		return err
 	}
+	// The entities file derives from the entity shard files, so the shards are
+	// reconciled before it.
 	if err := r.reconcileEntityShards(ranges); err != nil {
+		return err
+	}
+	if err := r.reconcileEntities(ranges); err != nil {
 		return err
 	}
 	if err := r.reconcileContentShards(ranges); err != nil {
@@ -261,26 +250,27 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
-// initViewState allocates the reader-facing view sets that seed() fills. Run
-// calls it before seeding so every start builds them through one path.
+// initViewState allocates the small cross-range state every start builds through
+// one path. The reader-facing shard views are derived per range and committed
+// straight to disk; nothing coverage-sized is retained here.
 func (r *Runner) initViewState() {
-	r.contentShards = trie.NewContentShardSet()
-	r.tokenShards = trie.NewTokenShardSet()
-	r.channelShards = trie.NewChannelShardSet()
-	r.nameShards = trie.NewNameShardSet()
-	r.uriShards = trie.NewUriShardSet()
 	r.channelKeys = make(map[string][]trie.ChannelKey)
+	r.entityOwners = make(map[string]string)
 }
 
 // seed replays the events of every verified range below next into the spend
 // index, so a spend of a claim created earlier still resolves. Each range is
-// replayed from its own file and released; only the value-free coverage the
-// index rewrite needs is retained.
+// replayed from its own file and released; the value-free coverage is held only
+// long enough to decide whether the on-disk index already describes it, and the
+// reader-facing views are rebuilt by the reconcile paths that follow, streaming
+// the same ranges through the merge entry points. Entity owners gather per range
+// so a spend of a claim created earlier still attaches to its name's row.
 func (r *Runner) seed(ranges []scan.Range, next int64) error {
 	if next <= 1 || len(ranges) == 0 {
 		return nil
 	}
 	total := 0
+	var topHeight int64
 	for _, rg := range ranges {
 		if rg.To >= next {
 			continue
@@ -289,44 +279,52 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 		if err != nil {
 			return fmt.Errorf("seed %s: %w", rg.Dir, err)
 		}
-		// Values are refilled per range for the views and dropped with this
-		// slice, so no coverage-sized value copy lives in memory. Channel keys
-		// gather as each range seeds: an item verifies against a certificate
-		// published at or before its height, so ranges in log order see every
-		// key their items can use.
+		// Values are refilled per range for the spend index and channel keys and
+		// dropped with this slice, so no coverage-sized value copy lives in memory.
+		// Channel keys gather as each range seeds: an item verifies against a
+		// certificate published at or before its height, so ranges in log order see
+		// every key their items can use.
 		if err := scan.FillEventValues(rg.Dir, ev); err != nil {
 			return fmt.Errorf("seed values %s: %w", rg.Dir, err)
 		}
 		r.scan.Seed(ev)
 		trie.MergeChannelKeys(r.channelKeys, trie.ChannelKeysFrom(ev))
-		r.contentShards.Add(trie.ContentRowsFrom(ev))
-		r.tokenShards.Add(trie.TokenRowsFrom(ev))
-		seedRows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
-		r.channelShards.Add(seedRows)
-		r.nameShards.Add(trie.NameRowsFrom(ev))
-		r.uriShards.Add(trie.URIRowsFrom(ev))
+		// Owners gain this range's creates and carry across ranges; the returned
+		// per-name updates are dropped -- the reconcile paths re-derive them by
+		// streaming the same ranges when a fold is needed.
+		trie.EntityUpdates(ev, r.entityOwners)
 		for i := range ev {
-			ev[i].Value = nil
+			if ev[i].Height > topHeight {
+				topHeight = ev[i].Height
+			}
 		}
-		r.events = append(r.events, ev...)
 		total += len(ev)
 	}
 	r.log.Info("seeded spend state", zap.Int("events", total), zap.Int64("before_height", next))
 	// The index is derived from the verified event log, so a manifest that
 	// already covers exactly the events seeded here needs no rewrite. Skipping
-	// the start-up rewrite keeps restart cost proportional to new ranges.
-	var topHeight int64
-	for i := range r.events {
-		if r.events[i].Height > topHeight {
-			topHeight = r.events[i].Height
-		}
-	}
-	if indexCurrent(index.Dir(r.cfg.Store.Dir), topHeight, len(r.events)) {
+	// the start-up rewrite keeps restart cost proportional to new ranges -- and
+	// with it, any coverage-sized retention: the skip path above holds each range's
+	// events only until the loop moves on.
+	if indexCurrent(index.Dir(r.cfg.Store.Dir), topHeight, total) {
 		r.log.Info("index current; skip start-up rewrite",
-			zap.Int64("to", topHeight), zap.Int("events", len(r.events)))
+			zap.Int64("to", topHeight), zap.Int("events", total))
 		return nil
 	}
-	return r.writeIndex()
+	// Stale or absent: rebuild from the seeded coverage. The log is re-read here
+	// rather than kept across the loop, so only this path holds it in memory, and
+	// only until the rewrite lands.
+	var seeded []scan.Range
+	for _, rg := range ranges {
+		if rg.To < next {
+			seeded = append(seeded, rg)
+		}
+	}
+	coverage, err := r.coverageEvents(seeded)
+	if err != nil {
+		return err
+	}
+	return r.writeIndex(coverage)
 }
 
 // indexCurrent reports whether the on-disk index manifest already describes the
@@ -357,12 +355,14 @@ func indexCurrent(dir string, topHeight int64, events int) bool {
 	return true
 }
 
-// writeIndex exports the query views from every verified event accumulated so
-// far. The whole index is rewritten after each range; incremental updates are
-// deferred until a measurement demands them.
-func (r *Runner) writeIndex() error {
+// writeIndex exports the query views from the verified coverage. This is the one
+// path that holds the whole event log in memory, and only on the start-up rebuild
+// path: steady state folds each range into the index through Update instead, so no
+// coverage-sized slice outlives a range. Callers release the coverage as soon as
+// the build lands.
+func (r *Runner) writeIndex(events []chain.Event) error {
 	dir := index.Dir(r.cfg.Store.Dir)
-	m, err := index.Build(dir, r.events)
+	m, err := index.Build(dir, events)
 	if err != nil {
 		return fmt.Errorf("write index: %w", err)
 	}
@@ -373,6 +373,88 @@ func (r *Runner) writeIndex() error {
 		zap.String("dir", dir),
 	)
 	return nil
+}
+
+// updateIndex folds this range's events into the query views on disk, bound to
+// the new coverage. The fold streams each view file one row at a time and merges
+// with the range's rows under the view's order, so no coverage-sized buffer is
+// built; the manifest is written last, and a fold it cannot vouch for fails with
+// index.ErrRebuildRequired.
+func (r *Runner) updateIndex(events []chain.Event) error {
+	dir := index.Dir(r.cfg.Store.Dir)
+	m, err := index.Update(dir, events)
+	if errors.Is(err, index.ErrRebuildRequired) {
+		r.log.Warn("index state unusable; rebuilding from verified coverage", zap.String("reason", err.Error()))
+		return r.rebuildIndex()
+	}
+	if err != nil {
+		return fmt.Errorf("update index: %w", err)
+	}
+	r.log.Info("index updated",
+		zap.Int("events", m.EventCount),
+		zap.Int64("from", m.From),
+		zap.Int64("to", m.To),
+		zap.String("dir", dir),
+	)
+	return nil
+}
+
+// rebuildIndex rewrites the query views over every verified range on disk. It is
+// the fallback for a fold that cannot vouch for the state behind it -- a view file
+// missing or tampered, or a manifest that disagrees with them -- and the one index
+// path that holds the whole event log in memory; callers release it as soon as the
+// rewrite lands.
+func (r *Runner) rebuildIndex() error {
+	ranges, err := scan.VerifiedRanges(r.cfg.Store.Dir)
+	if err != nil {
+		return fmt.Errorf("verified ranges: %w", err)
+	}
+	coverage, err := r.coverageEvents(ranges)
+	if err != nil {
+		return err
+	}
+	return r.writeIndex(coverage)
+}
+
+// streamCoverage streams every verified range's events through fn one at a time,
+// so a rebuild folds ranges through the merge entry points without holding more
+// than one range plus whatever fn retains. Values are refilled per range only
+// when fn derives rows that need them; nothing coverage-sized lives in memory.
+func (r *Runner) streamCoverage(ranges []scan.Range, withValues bool, fn func(rg scan.Range, ev []chain.Event) error) error {
+	for _, rg := range ranges {
+		ev, err := scan.ReadEvents(rg.Dir)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", rg.Dir, err)
+		}
+		if withValues {
+			if err := scan.FillEventValues(rg.Dir, ev); err != nil {
+				return fmt.Errorf("fill values %s: %w", rg.Dir, err)
+			}
+		}
+		if err := fn(rg, ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// coverageEvents reads every verified range's events back from disk, refilling
+// each range's values. It is the fallback path only: legacy or corrupt writer
+// state needs a full rewrite over coverage, and that is the one place the whole
+// event log is held in memory. Callers release it as soon as the rewrite lands.
+func (r *Runner) coverageEvents(ranges []scan.Range) ([]chain.Event, error) {
+	var out []chain.Event
+	for _, rg := range ranges {
+		ev, err := scan.ReadEvents(rg.Dir)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", rg.Dir, err)
+		}
+		if err := scan.FillEventValues(rg.Dir, ev); err != nil {
+			return nil, fmt.Errorf("fill values %s: %w", rg.Dir, err)
+		}
+		out = append(out, ev...)
+	}
+	return out, nil
 }
 
 // step writes every range from next up to the current tip, then waits.
@@ -436,15 +518,15 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		}
 		r.log.Info("range verified", zap.String("dir", dir), zap.String("event_root", m.EventRoot))
 	}
-	r.events = append(r.events, res.Events...)
 	r.written = append(r.written, scan.Range{From: m.From, To: m.To, Dir: dir})
-	if err := r.writeIndex(); err != nil {
-		// The range is already on disk. Drop the unindexed events so a retry
-		// of the same height does not duplicate them in the next build.
-		r.events = r.events[:len(r.events)-len(res.Events)]
+	if err := r.updateIndex(res.Events); err != nil {
+		// The range is already on disk. Drop it from the committed list so a retry
+		// does not double-count it, and stop: the index views may be ahead of their
+		// manifest after a partial fold, and only the start-up rebuild can vouch for
+		// the coverage again.
 		r.written = r.written[:len(r.written)-1]
 		r.ext.Rollback()
-		return err
+		return fmt.Errorf("%w: %v", errIndexCommit, err)
 	}
 	// The range and its index are durable: commit the trie, one staged block
 	// at a time, then save the checkpoint last. A failure anywhere in this
@@ -472,57 +554,59 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		return fmt.Errorf("%w: save trie checkpoint: %w", errTrieCommit, err)
 	}
 
-	// The checkpoint is durable. Refresh the winner view for every name this
-	// range touched — the trie now holds the range's changes — and rewrite the
-	// file bound to it. A failure here is fatal like the rest of the commit
-	// window: the checkpoint already advanced, so an in-process retry would
-	// append the range's blocks again. A stale or missing winners file is
-	// rebuilt from verified coverage at the next start.
-	if err := r.refreshWinners(pending); err != nil {
+	// The checkpoint is durable. Refresh the winner view for every name this range
+	// touched — the trie now holds the range's changes — and fold those names into
+	// the shard view: only their slots are read back verified, refolded, and
+	// rewritten, while untouched slots keep their files. The flat winners file then
+	// streams from those slot files one slot at a time, so neither output holds the
+	// winner set in memory beyond the fold itself. A failure here is fatal like the
+	// rest of the commit window: the checkpoint already advanced, so an in-process
+	// retry would append the range's blocks again. Stale or missing winners state
+	// is rebuilt from verified coverage at the next start.
+	deltas, err := r.refreshWinners(pending)
+	if err != nil {
 		return fmt.Errorf("%w: refresh winners: %w", errTrieCommit, err)
 	}
-	if _, err := r.writeWinners(m.To, res.TipHash()); err != nil {
-		return fmt.Errorf("%w: write winners: %w", errTrieCommit, err)
-	}
-	// The reader-facing shard projection derives from the same winner map this
-	// range just refreshed and follows the same window; a failure here is fatal
-	// like the rest of the commit window.
-	if _, err := r.writeWinnersShards(m.To, res.TipHash()); err != nil {
+	if _, err := r.mergeWinnersShards(deltas, m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write winners shards: %w", errTrieCommit, err)
 	}
-	// The entity view and its reader-facing shard projection derive from the
-	// same verified events and winner map this range just committed; grouping
-	// happens once for both outputs. A failure here is fatal like the rest of
-	// the commit window.
-	if _, _, err := r.writeEntityViews(m.To, res.TipHash()); err != nil {
+	if _, err := r.writeWinnersFile(m.To, res.TipHash()); err != nil {
+		return fmt.Errorf("%w: write winners: %w", errTrieCommit, err)
+	}
+	// The entity view and its reader-facing shard projection derive from the same
+	// verified events and winner map this range just committed. This range's records
+	// fold into the slots the touched names hash to — existing slot files are read
+	// back verified, regrouped under the same stable sort, and rewritten — and the
+	// flat entities file streams from those slot files one slot at a time. The owner
+	// map gains this range's creates so spends of claims created in earlier ranges
+	// still attach. A failure here is fatal like the rest of the commit window.
+	updates := trie.EntityUpdates(res.Events, r.entityOwners)
+	if _, _, err := r.mergeEntityViews(updates, m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write entity views: %w", errTrieCommit, err)
 	}
-	// The content view is a pointer index, not another copy of the records:
-	// each content hash maps to the claim that declares it. This range's rows
-	// join the cached slot set here -- hashed once, at the only durability
-	// boundary -- and the commit rewrites only the slots those rows touch; a
-	// failure here is fatal like the rest of the commit window.
-	r.contentShards.Add(trie.ContentRowsFrom(res.Events))
-	if _, err := r.writeContentShards(m.To, res.TipHash()); err != nil {
+	// The content view is a pointer index, not another copy of the records: each
+	// content hash maps to the claim that declares it. This range's rows fold
+	// straight into the slots they touch — existing slot files are read back
+	// verified, refolded under the same invariant, and rewritten, while untouched
+	// slots keep their files — so no coverage-sized set lives in memory; a failure
+	// here is fatal like the rest of the commit window.
+	if _, err := r.mergeContentShards(trie.ContentRowsFrom(res.Events), m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write content shards: %w", errTrieCommit, err)
 	}
 	// The token view is an alias index of the words and tags claims carry, so
-	// readers can find a claim by what it says rather than by name or content
-	// hash. This range's rows join the cached slot set here -- hashed once, at the
-	// only durability boundary -- and the commit rewrites only the slots those rows
-	// touch; a failure here is fatal like the rest of the commit window.
-	r.tokenShards.Add(trie.TokenRowsFrom(res.Events))
-	if _, err := r.writeTokenShards(m.To, res.TipHash()); err != nil {
+	// readers can find a claim by what it says rather than by name or content hash.
+	// This range's rows fold straight into the slots they touch under the same cap
+	// and ordering the set applies; a failure here is fatal like the rest of the
+	// commit window.
+	if _, err := r.mergeTokenShards(trie.TokenRowsFrom(res.Events), m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write token shards: %w", errTrieCommit, err)
 	}
 	// The channel directory lists a channel's items by the channel claim ID its
 	// signed values carry, so readers can walk a channel without scanning names.
 	// Each row must verify against its certificate's key: gather this range's
-	// certificates into the cumulative map first, then add only the verified rows
-	// to the cached slot set -- hashed once, at the only durability boundary --
-	// and the commit rewrites only the slots those rows touch; a failure here is
-	// fatal like the rest of the commit window. Only the signed era contributes:
-	// pre-envelope values name no channel.
+	// certificates into the cumulative map first, then fold only the verified rows
+	// into the slots they touch; a failure here is fatal like the rest of the commit
+	// window. Only the signed era contributes: pre-envelope values name no channel.
 	trie.MergeChannelKeys(r.channelKeys, trie.ChannelKeysFrom(res.Events))
 	rows, st := trie.ChannelRowsFrom(res.Events, r.channelKeys)
 	r.log.Info("channel verification",
@@ -531,24 +615,21 @@ func (r *Runner) step(ctx context.Context, next *int64) error {
 		zap.Int("failed", st.Failed),
 		zap.Int("unknown_key", st.UnknownKey),
 		zap.Int("bad_outpoint", st.BadOutpoint))
-	r.channelShards.Add(rows)
-	if _, err := r.writeChannelShards(m.To, res.TipHash()); err != nil {
+	if _, err := r.mergeChannelShards(rows, m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write channel shards: %w", errTrieCommit, err)
 	}
 	// The name directory lists every claim under its name, so readers can browse and
-	// autocomplete without scanning the event log. This range's rows join the cached
-	// row set here -- the layout is position-global, so the commit re-packs the
-	// directory and skips chunk files whose bytes are unchanged; a failure here is
-	// fatal like the rest of the commit window.
-	r.nameShards.Add(trie.NameRowsFrom(res.Events))
-	if _, err := r.writeNameShards(m.To, res.TipHash()); err != nil {
+	// autocomplete without scanning the event log. This range's rows fold into the
+	// directory here — the layout is position-global, so the fold re-packs the
+	// chunks from the first changed one and skips chunk files whose bytes are
+	// unchanged; a failure here is fatal like the rest of the commit window.
+	if _, err := r.mergeNameShards(trie.NameRowsFrom(res.Events), m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write name shards: %w", errTrieCommit, err)
 	}
 	// The uri view lets readers resolve a source url straight to the claim that
-	// carries it. This range's rows join the cached slot set here; a failure is fatal
-	// like the rest of the commit window.
-	r.uriShards.Add(trie.URIRowsFrom(res.Events))
-	if _, err := r.writeURIShards(m.To, res.TipHash()); err != nil {
+	// carries it. This range's rows fold straight into the slots they touch; a
+	// failure is fatal like the rest of the commit window.
+	if _, err := r.mergeURIShards(trie.URIRowsFrom(res.Events), m.To, res.TipHash()); err != nil {
 		return fmt.Errorf("%w: write uri shards: %w", errTrieCommit, err)
 	}
 	// Shipping reads only what is durable above. A target's ledger keeps its
@@ -844,10 +925,11 @@ func (r *Runner) healTrie(ctx context.Context, dir, cpPath string, tail []scan.R
 // reconcileWinners makes the in-memory winner map match the trie state on disk
 // before the loop starts. When the winners file is bound to the current
 // checkpoint it is loaded as-is; when it is missing, corrupt, or stale the map
-// is rebuilt by reading every verified event's name back through the trie, and
-// the file is rewritten immediately so an idle daemon still exports it. A cold
-// start has neither state nor coverage to reconcile against; its first range
-// write produces the file.
+// is rebuilt by reading every verified event's name back through the trie. The
+// flat winners file is exported by reconcileWinnersFile after the shard state is
+// committed, since it streams from the shard files. A cold start has neither
+// state nor coverage to reconcile against; its first range write produces the
+// map.
 func (r *Runner) reconcileWinners(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
@@ -870,9 +952,15 @@ func (r *Runner) reconcileWinners(ranges []scan.Range) error {
 	r.log.Warn("winners state unusable; rebuilding from verified coverage", zap.String("reason", reason))
 
 	names := make(map[string]struct{})
-	for _, ev := range r.events {
-		if ev.Name != "" {
-			names[ev.Name] = struct{}{}
+	for _, rg := range ranges {
+		ev, rerr := scan.ReadEvents(rg.Dir)
+		if rerr != nil {
+			return fmt.Errorf("winners rebuild read %s: %w", rg.Dir, rerr)
+		}
+		for i := range ev {
+			if ev[i].Name != "" {
+				names[ev[i].Name] = struct{}{}
+			}
 		}
 	}
 	height := r.ct.Height()
@@ -887,18 +975,23 @@ func (r *Runner) reconcileWinners(ranges []scan.Range) error {
 		}
 	}
 	r.winners = rebuilt
-
-	last := ranges[len(ranges)-1]
-	_, err = r.writeWinners(last.To, last.Manifest.TipHash)
-	return err
+	// The flat file rides along with the rebuild: a manifest that vouched for a
+	// file the trie no longer matches, or a file the disk corrupted, is rewritten
+	// from the same map so an idle daemon still exports a consistent winners.jsonl.
+	if _, werr := trie.WriteWinners(dir, r.winners, r.cp.Height, r.cp.TrieHeight, r.cp.Hash); werr != nil {
+		return fmt.Errorf("rewrite winners: %w", werr)
+	}
+	r.log.Info("winners written", zap.Int("names", len(r.winners)), zap.Int64("height", r.cp.Height))
+	return nil
 }
 
 // refreshWinners reads back the trie node for every name this range's changes
-// touched and updates or drops its winner. Names come from claim scripts, the
-// same bytes the trie indexes by; a name with no active best claim leaves no
-// winner and drops out of the map. A name the trie has never seen yields no
-// node, which is not an error.
-func (r *Runner) refreshWinners(pending [][]change.Change) error {
+// touched and updates or drops its winner, returning one delta per touched name:
+// a present winner to fold into the shard view, or an absent one that drops the
+// name out. Names come from claim scripts, the same bytes the trie indexes by; a
+// name with no active best claim leaves no winner and drops out of the map. A
+// name the trie has never seen yields no node, which is not an error.
+func (r *Runner) refreshWinners(pending [][]change.Change) (map[string]trie.WinnerDelta, error) {
 	seen := make(map[string]struct{})
 	for _, chgs := range pending {
 		for _, chg := range chgs {
@@ -908,26 +1001,62 @@ func (r *Runner) refreshWinners(pending [][]change.Change) error {
 		}
 	}
 	height := r.ct.Height()
+	deltas := make(map[string]trie.WinnerDelta, len(seen))
 	for name := range seen {
 		tn, err := r.ct.NodeAt(height, []byte(name))
 		if err != nil {
-			return fmt.Errorf("node at %d for %q: %w", height, name, err)
+			return nil, fmt.Errorf("node at %d for %q: %w", height, name, err)
 		}
+		d := trie.WinnerDelta{Name: name}
 		if w, ok := trie.WinnerOf(name, tn); ok {
 			r.winners[name] = w
+			d.Winner, d.Present = w, true
 		} else {
 			delete(r.winners, name)
 		}
+		deltas[name] = d
 	}
-	return nil
+	return deltas, nil
 }
 
-// writeWinners rewrites winners.jsonl and its manifest bound to the current
-// checkpoint state. Callers sit at a durability boundary: after a range's
-// checkpoint is saved, or after a reconcile rebuilt the view from coverage.
-func (r *Runner) writeWinners(height int64, tipHash string) (*trie.WinnersManifest, error) {
-	m, err := trie.WriteWinners(trie.Dir(r.cfg.Store.Dir), r.winners, height, int64(r.ct.Height()), tipHash)
-	if err != nil {
+// mergeWinnersShards folds this range's winner deltas into the sharded winner
+// view: only the slots the touched names hash to are read back verified,
+// refolded, and rewritten; untouched slots keep their files. Writer state that
+// is legacy-shaped or corrupt fails with trie.ErrShardStateUnusable and falls
+// back to one full rewrite from the winner map -- small per-name state, a
+// rewrite cost, never a correctness cost.
+func (r *Runner) mergeWinnersShards(deltas map[string]trie.WinnerDelta, height int64, tipHash string) (*trie.ShardManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	m, err := trie.MergeWinnersShards(dir, deltas, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		r.log.Warn("winners shard state unusable; rewriting from the winner map")
+		m, err = trie.WriteWinnersShards(dir, r.winners, height, int64(r.ct.Height()), tipHash)
+		if err != nil {
+			return nil, fmt.Errorf("write winners shards: %w", err)
+		}
+	} else if err != nil {
+		return nil, fmt.Errorf("merge winners shards: %w", err)
+	}
+	r.log.Info("winner shards written", zap.Int("names", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// writeWinnersFile derives winners.jsonl from the sharded winner view on disk,
+// streaming its slot files one at a time so the whole file never lives in memory.
+// Writer state that is legacy-shaped or corrupt fails with
+// trie.ErrShardStateUnusable and falls back to one full rewrite from the winner
+// map. Callers sit at a durability boundary: after a range's shards are merged,
+// or after a reconcile found the file unbound.
+func (r *Runner) writeWinnersFile(height int64, tipHash string) (*trie.WinnersManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	m, err := trie.WriteWinnersFile(dir, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		r.log.Warn("winners shard state unusable; rewriting the file from the winner map")
+		m, err = trie.WriteWinners(dir, r.winners, height, int64(r.ct.Height()), tipHash)
+		if err != nil {
+			return nil, fmt.Errorf("write winners: %w", err)
+		}
+	} else if err != nil {
 		return nil, fmt.Errorf("write winners: %w", err)
 	}
 	r.log.Info("winners written", zap.Int("names", m.Count), zap.Int64("height", m.Height))
@@ -951,61 +1080,43 @@ func (r *Runner) reconcileWinnersShards(ranges []scan.Range) error {
 	r.log.Warn("winners shards state unusable; rebuilding from verified coverage")
 
 	last := ranges[len(ranges)-1]
-	_, err := r.writeWinnersShards(last.To, last.Manifest.TipHash)
+	_, err := trie.WriteWinnersShards(trie.Dir(r.cfg.Store.Dir), r.winners, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
 	return err
 }
 
-// writeWinnersShards rewrites the sharded winner view bound to the current
-// checkpoint state. Callers sit at a durability boundary: after a range's
-// checkpoint is saved, or after a reconcile rebuilt the shards from the winner
-// map.
-func (r *Runner) writeWinnersShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := trie.WriteWinnersShards(trie.Dir(r.cfg.Store.Dir), r.winners, height, int64(r.ct.Height()), tipHash)
-	if err != nil {
-		return nil, fmt.Errorf("write winners shards: %w", err)
-	}
-	r.log.Info("winner shards written", zap.Int("names", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
-	return m, nil
-}
-
-// reconcileEntities makes the entities file match the trie state on disk
-// before the loop starts. When it is bound to the current checkpoint it is
-// left as-is; when it is missing, corrupt, or stale it is rebuilt from every
-// verified event and the winner map, and rewritten immediately so an idle
-// daemon still exports it. A cold start has neither state nor coverage to
-// reconcile against; its first range write produces the file.
-func (r *Runner) reconcileEntities(ranges []scan.Range) error {
+// reconcileWinnersFile makes winners.jsonl match the trie state on disk before
+// the loop starts. When it is bound to the current checkpoint it is left as-is;
+// when it is missing, corrupt, or stale it streams from the shard files just
+// committed, so an idle daemon still exports it. A cold start has neither state
+// nor coverage to reconcile against; its first range write produces the file.
+func (r *Runner) reconcileWinnersFile(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
 	}
 	dir := trie.Dir(r.cfg.Store.Dir)
-	if trie.EntitiesBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
-		return nil
+	raw, err := os.ReadFile(trie.WinnersManifestPath(dir))
+	if err == nil {
+		var m trie.WinnersManifest
+		if json.Unmarshal(raw, &m) == nil && m.Format == trie.WinnersFormat &&
+			m.Height == r.cp.Height && m.TrieHeight == r.cp.TrieHeight && m.TipHash == r.cp.Hash {
+			return nil
+		}
 	}
-	r.log.Warn("entities state unusable; rebuilding from verified coverage")
-
+	r.log.Warn("winners file state unusable; re-deriving from shard files")
 	last := ranges[len(ranges)-1]
-	_, err := r.writeEntities(last.To, last.Manifest.TipHash)
+	_, err = r.writeWinnersFile(last.To, last.Manifest.TipHash)
 	return err
 }
 
-// writeEntities rewrites entities.jsonl and its manifest bound to the current
-// checkpoint state. Callers sit at a durability boundary: after a range's
-// checkpoint is saved, or after a reconcile rebuilt the view from coverage.
-func (r *Runner) writeEntities(height int64, tipHash string) (*trie.EntitiesManifest, error) {
-	m, err := trie.WriteEntities(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
-	if err != nil {
-		return nil, fmt.Errorf("write entities: %w", err)
-	}
-	r.log.Info("entities written", zap.Int("names", m.NameCount), zap.Int("claims", m.ClaimCount), zap.Int64("height", m.Height))
-	return m, nil
-}
-
 // reconcileEntityShards makes the sharded entity view match the trie state on
-// disk before the loop starts. When the shard manifest is bound to the current
-// checkpoint it is left as-is; when it is missing or stale the shards are
-// rewritten from the verified event coverage and winner map, so an idle daemon
-// still exports them. A cold start has neither state nor coverage to reconcile
+// disk before the loop starts. When it is bound to the current checkpoint it is
+// left as-is; when it is missing or stale every verified range streams through
+// the merge entry point one at a time, folding its records into the slots the
+// touched names hash to under the winner map reconcileWinners just loaded, then
+// an empty fold rebinds the manifest to the checkpoint state. Writer state that
+// is legacy-shaped or corrupt fails with trie.ErrShardStateUnusable and falls
+// back to one full rewrite over verified coverage -- a rewrite cost, never a
+// correctness cost. A cold start has neither state nor coverage to reconcile
 // against; its first range write produces the shards.
 func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
@@ -1018,28 +1129,130 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 	r.log.Warn("entity shards state unusable; rebuilding from verified coverage")
 
 	last := ranges[len(ranges)-1]
-	_, err := r.writeEntityShards(last.To, last.Manifest.TipHash)
+	err := r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
+		updates := trie.EntityUpdates(ev, r.entityOwners)
+		_, merr := trie.MergeEntityShards(dir, updates, r.winners, rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		events, rerr := r.coverageEvents(ranges)
+		if rerr != nil {
+			return rerr
+		}
+		_, werr := trie.WriteEntityShards(dir, events, r.winners, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
+		return werr
+	}
+	if err != nil {
+		return err
+	}
+	// Rebind the manifest to the checkpoint state: the folds above bound it range
+	// by range; the empty fold touches no slots and writes the final binding.
+	_, err = trie.MergeEntityShards(dir, nil, r.winners, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
 	return err
 }
 
-// writeEntityShards rewrites the sharded entity view bound to the current
-// checkpoint state. Callers sit at a durability boundary: after a range's
-// checkpoint is saved, or after a reconcile rebuilt the shards from coverage.
-func (r *Runner) writeEntityShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := trie.WriteEntityShards(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
-	if err != nil {
-		return nil, fmt.Errorf("write entity shards: %w", err)
+// reconcileEntities makes the entities file match the trie state on disk before
+// the loop starts. It runs after reconcileEntityShards, so the shard files it
+// streams from are already bound: when the file is unbound it re-derives from
+// them one slot at a time. Writer state that cannot vouch for those bytes falls
+// back to one full rewrite over verified coverage. A cold start has neither
+// state nor coverage to reconcile against; its first range write produces the
+// file.
+func (r *Runner) reconcileEntities(ranges []scan.Range) error {
+	if len(ranges) == 0 || r.cp == nil {
+		return nil
 	}
-	r.log.Info("entity shards written", zap.Int("names", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	dir := trie.Dir(r.cfg.Store.Dir)
+	if trie.EntitiesBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
+		return nil
+	}
+	r.log.Warn("entities state unusable; re-deriving from shard files")
+
+	last := ranges[len(ranges)-1]
+	_, err := r.writeEntitiesFile(last.To, last.Manifest.TipHash)
+	return err
+}
+
+// writeEntitiesFile derives entities.jsonl from the sharded entity view on disk,
+// streaming its slot files one at a time so the whole file never lives in memory.
+// Writer state that is legacy-shaped or corrupt fails with
+// trie.ErrShardStateUnusable and falls back to one full rewrite over verified
+// coverage. Callers sit at a durability boundary: after a range's entity views
+// are merged, or after a reconcile found the file unbound.
+func (r *Runner) writeEntitiesFile(height int64, tipHash string) (*trie.EntitiesManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	m, err := trie.WriteEntitiesFile(dir, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		return r.rewriteEntities(height, tipHash)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("write entities: %w", err)
+	}
+	r.log.Info("entities written", zap.Int("names", m.NameCount), zap.Int("claims", m.ClaimCount), zap.Int64("height", m.Height))
 	return m, nil
 }
 
-// writeEntityViews groups the verified events once and writes the entity view
-// and its shard projection together, bound to the same checkpoint state. The
-// commit window uses this; the reconcile paths write the views separately
-// because they run once at start.
-func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesManifest, *trie.ShardManifest, error) {
-	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Store.Dir), r.events, r.winners, height, int64(r.ct.Height()), tipHash)
+// rewriteEntities rebuilds entities.jsonl over verified coverage. It is the one
+// path that holds the whole event log in memory, and only when shard state cannot
+// vouch for the slots on disk; callers release it as soon as the rewrite lands.
+func (r *Runner) rewriteEntities(height int64, tipHash string) (*trie.EntitiesManifest, error) {
+	r.log.Warn("entity shard state unusable; rewriting entities from verified coverage")
+	ranges, err := scan.VerifiedRanges(r.cfg.Store.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("verified ranges: %w", err)
+	}
+	events, err := r.coverageEvents(ranges)
+	if err != nil {
+		return nil, err
+	}
+	m, err := trie.WriteEntities(trie.Dir(r.cfg.Store.Dir), events, r.winners, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write entities: %w", err)
+	}
+	r.log.Info("entities written", zap.Int("names", m.NameCount), zap.Int("claims", m.ClaimCount), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// mergeEntityViews folds this range's record updates into the sharded entity
+// view and derives the flat entities file from it, bound to the same checkpoint
+// state. Writer state that cannot vouch for the slots on disk falls back to one
+// full rewrite over verified coverage. Callers sit at a durability boundary:
+// after a range's events and winner refresh are durable.
+func (r *Runner) mergeEntityViews(updates map[string]map[string][]chain.Event, height int64, tipHash string) (*trie.EntitiesManifest, *trie.ShardManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	sm, err := trie.MergeEntityShards(dir, updates, r.winners, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		return r.rewriteEntityViews(height, tipHash)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("merge entity shards: %w", err)
+	}
+	em, err := trie.WriteEntitiesFile(dir, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		return r.rewriteEntityViews(height, tipHash)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("write entities: %w", err)
+	}
+	r.log.Info("entity views written", zap.Int("names", em.NameCount), zap.Int("claims", em.ClaimCount), zap.Int("slots", sm.Slots), zap.Int64("height", em.Height))
+	return em, sm, nil
+}
+
+// rewriteEntityViews rebuilds the entity view and its shard projection over
+// verified coverage. It is the one path that holds the whole event log in memory,
+// and only when shard state cannot vouch for the slots on disk; callers release
+// it as soon as the rewrite lands.
+func (r *Runner) rewriteEntityViews(height int64, tipHash string) (*trie.EntitiesManifest, *trie.ShardManifest, error) {
+	r.log.Warn("entity view state unusable; rewriting from verified coverage")
+	ranges, err := scan.VerifiedRanges(r.cfg.Store.Dir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("verified ranges: %w", err)
+	}
+	events, err := r.coverageEvents(ranges)
+	if err != nil {
+		return nil, nil, err
+	}
+	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Store.Dir), events, r.winners, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("write entity views: %w", err)
 	}
@@ -1047,13 +1260,14 @@ func (r *Runner) writeEntityViews(height int64, tipHash string) (*trie.EntitiesM
 	return em, sm, nil
 }
 
-// reconcileContentShards makes the sharded content view match the trie state on
-// disk before the loop starts. When the shard manifest is bound to the current
-// checkpoint it is left as-is; when it is missing or stale the shards are
-// committed from the slot set seeded from every verified event at startup --
-// whose raw values seed() refilled from each range's values.bin -- so an idle
-// daemon still exports them. A cold start has neither state nor coverage to
-// reconcile against; its first range write produces the shards.
+// reconcileContentShards makes the sharded content view match the checkpoint on
+// disk before the loop starts. When it is bound it is left as-is; when it is
+// missing or stale every verified range streams through the merge entry point one
+// at a time -- existing slot files are read back verified, refolded under the
+// invariant the set applies, and rewritten -- then an empty fold rebinds the
+// manifest. Writer state that cannot vouch for the slots on disk falls back to
+// one full rewrite over verified coverage. A cold start has neither state nor
+// coverage to reconcile against; its first range write produces the shards.
 func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
@@ -1065,17 +1279,52 @@ func (r *Runner) reconcileContentShards(ranges []scan.Range) error {
 	r.log.Warn("content shards state unusable; rebuilding from verified coverage")
 
 	last := ranges[len(ranges)-1]
-	_, err := r.writeContentShards(last.To, last.Manifest.TipHash)
+	err := r.streamCoverage(ranges, true, func(rg scan.Range, ev []chain.Event) error {
+		_, merr := trie.MergeContentShards(dir, trie.ContentRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		_, werr := r.rewriteContentShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	if err != nil {
+		return err
+	}
+	_, err = trie.MergeContentShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
 	return err
 }
 
-// writeContentShards commits the cached slot set bound to the given checkpoint
-// state. Callers sit at a durability boundary: after a range's rows have joined
-// the set and its checkpoint saved, or after a reconcile committed the seeded
-// coverage. Only the slots the set marks dirty are re-committed; the rest keep
-// the files already on disk.
-func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.contentShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
+// mergeContentShards folds this range's content pointer rows into the slots they
+// touch; writer state that cannot vouch for the slots on disk falls back to one
+// full rewrite over verified coverage.
+func (r *Runner) mergeContentShards(rows []trie.ContentPointer, height int64, tipHash string) (*trie.ShardManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	m, err := trie.MergeContentShards(dir, rows, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		ranges, rerr := scan.VerifiedRanges(r.cfg.Store.Dir)
+		if rerr != nil {
+			return nil, fmt.Errorf("verified ranges: %w", rerr)
+		}
+		return r.rewriteContentShards(height, tipHash, ranges)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("merge content shards: %w", err)
+	}
+	r.log.Info("content shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// rewriteContentShards rebuilds the sharded content view over verified coverage.
+// It is the one path that holds the whole event log in memory, and only when
+// shard state cannot vouch for the slots on disk; callers release it as soon as
+// the rewrite lands.
+func (r *Runner) rewriteContentShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
+	r.log.Warn("content shard state unusable; rewriting from verified coverage")
+	events, err := r.coverageEvents(ranges)
+	if err != nil {
+		return nil, err
+	}
+	m, err := trie.WriteContentShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write content shards: %w", err)
 	}
@@ -1083,13 +1332,14 @@ func (r *Runner) writeContentShards(height int64, tipHash string) (*trie.ShardMa
 	return m, nil
 }
 
-// reconcileTokenShards makes the sharded token view match the trie state on disk
-// before the loop starts. When the shard manifest is bound to the current
-// checkpoint it is left as-is; when it is missing or stale the shards are
-// committed from the slot set seeded from every verified event at startup --
-// whose raw values seed() refilled from each range's values.bin -- so an idle
-// daemon still exports them. A cold start has neither state nor coverage to
-// reconcile against; its first range write produces the shards.
+// reconcileTokenShards makes the sharded token view match the checkpoint on disk
+// before the loop starts. When it is bound it is left as-is; when it is missing
+// or stale every verified range streams through the merge entry point one at a
+// time -- existing slot files are read back verified, refolded under the cap and
+// ordering the set applies, and rewritten -- then an empty fold rebinds the
+// manifest. Writer state that cannot vouch for the slots on disk falls back to
+// one full rewrite over verified coverage. A cold start has neither state nor
+// coverage to reconcile against; its first range write produces the shards.
 func (r *Runner) reconcileTokenShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
@@ -1101,17 +1351,67 @@ func (r *Runner) reconcileTokenShards(ranges []scan.Range) error {
 	r.log.Warn("token shards state unusable; rebuilding from verified coverage")
 
 	last := ranges[len(ranges)-1]
-	_, err := r.writeTokenShards(last.To, last.Manifest.TipHash)
+	err := r.streamCoverage(ranges, true, func(rg scan.Range, ev []chain.Event) error {
+		_, merr := trie.MergeTokenShards(dir, trie.TokenRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		_, werr := r.rewriteTokenShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	if err != nil {
+		return err
+	}
+	_, err = trie.MergeTokenShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
 	return err
 }
 
+// mergeTokenShards folds this range's token pointer rows into the slots they
+// touch; writer state that cannot vouch for the slots on disk falls back to one
+// full rewrite over verified coverage.
+func (r *Runner) mergeTokenShards(rows []trie.TokenPointer, height int64, tipHash string) (*trie.ShardManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	m, err := trie.MergeTokenShards(dir, rows, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		ranges, rerr := scan.VerifiedRanges(r.cfg.Store.Dir)
+		if rerr != nil {
+			return nil, fmt.Errorf("verified ranges: %w", rerr)
+		}
+		return r.rewriteTokenShards(height, tipHash, ranges)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("merge token shards: %w", err)
+	}
+	r.log.Info("token shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// rewriteTokenShards rebuilds the sharded token view over verified coverage. It
+// is the one path that holds the whole event log in memory, and only when shard
+// state cannot vouch for the slots on disk; callers release it as soon as the
+// rewrite lands.
+func (r *Runner) rewriteTokenShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
+	r.log.Warn("token shard state unusable; rewriting from verified coverage")
+	events, err := r.coverageEvents(ranges)
+	if err != nil {
+		return nil, err
+	}
+	m, err := trie.WriteTokenShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write token shards: %w", err)
+	}
+	r.log.Info("token shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
 // reconcileChannelShards makes the sharded channel view match the checkpoint on
-// disk before the loop starts. When the shard manifest is bound to the current
-// checkpoint it is left as-is; when it is missing or stale the shards are
-// committed from the slot set seeded from every verified event at startup --
-// whose raw values seed() refilled from each range's values.bin -- so an idle
-// daemon still exports them. A cold start has neither state nor coverage to
-// reconcile against; its first range write produces the shards.
+// disk before the loop starts. When it is bound it is left as-is; when it is
+// missing or stale every verified range streams through the merge entry point one
+// at a time -- existing slot files are read back verified, refolded under the
+// invariant the set applies, and rewritten -- then an empty fold rebinds the
+// manifest. Writer state that cannot vouch for the slots on disk falls back to
+// one full rewrite over verified coverage. A cold start has neither state nor
+// coverage to reconcile against; its first range write produces the shards.
 func (r *Runner) reconcileChannelShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
@@ -1123,13 +1423,68 @@ func (r *Runner) reconcileChannelShards(ranges []scan.Range) error {
 	r.log.Warn("channel shards state unusable; rebuilding from verified coverage")
 
 	last := ranges[len(ranges)-1]
-	_, err := r.writeChannelShards(last.To, last.Manifest.TipHash)
+	err := r.streamCoverage(ranges, true, func(rg scan.Range, ev []chain.Event) error {
+		rows, _ := trie.ChannelRowsFrom(ev, r.channelKeys)
+		_, merr := trie.MergeChannelShards(dir, rows, rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		_, werr := r.rewriteChannelShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	if err != nil {
+		return err
+	}
+	_, err = trie.MergeChannelShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
 	return err
 }
 
-// reconcileNameShards commits the seeded name directory when the on-disk state is
-// missing or bound to a different checkpoint, mirroring the other views: the rebuild
-// derives from the verified coverage already accumulated in r.events.
+// mergeChannelShards folds this range's verified channel rows into the slots they
+// touch; writer state that cannot vouch for the slots on disk falls back to one
+// full rewrite over verified coverage.
+func (r *Runner) mergeChannelShards(rows []trie.ChannelPointer, height int64, tipHash string) (*trie.ShardManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	m, err := trie.MergeChannelShards(dir, rows, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		ranges, rerr := scan.VerifiedRanges(r.cfg.Store.Dir)
+		if rerr != nil {
+			return nil, fmt.Errorf("verified ranges: %w", rerr)
+		}
+		return r.rewriteChannelShards(height, tipHash, ranges)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("merge channel shards: %w", err)
+	}
+	r.log.Info("channel shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// rewriteChannelShards rebuilds the sharded channel view over verified coverage.
+// It is the one path that holds the whole event log in memory, and only when
+// shard state cannot vouch for the slots on disk; callers release it as soon as
+// the rewrite lands.
+func (r *Runner) rewriteChannelShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
+	r.log.Warn("channel shard state unusable; rewriting from verified coverage")
+	events, err := r.coverageEvents(ranges)
+	if err != nil {
+		return nil, err
+	}
+	m, err := trie.WriteChannelShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, fmt.Errorf("write channel shards: %w", err)
+	}
+	r.log.Info("channel shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// reconcileNameShards commits the name directory when the on-disk state is
+// missing or stale. When it is bound it is left as-is; when it is unbound every
+// verified range streams through the merge entry point one at a time -- the
+// position-global layout re-packs chunks from the first changed one, keeping
+// chunk files whose bytes are unchanged -- then an empty fold rebinds the
+// manifest. Writer state that cannot vouch for the chunks on disk falls back to
+// one full rewrite over verified coverage. A cold start has neither state nor
+// coverage to reconcile against; its first range write produces the directory.
 func (r *Runner) reconcileNameShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
@@ -1138,48 +1493,55 @@ func (r *Runner) reconcileNameShards(ranges []scan.Range) error {
 	if trie.NameShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
-	r.log.Warn("name directory state unusable; rebuilding from verified coverage")
+	r.log.Warn("name shards state unusable; rebuilding from verified coverage")
 
 	last := ranges[len(ranges)-1]
-	_, err := r.writeNameShards(last.To, last.Manifest.TipHash)
+	err := r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
+		_, merr := trie.MergeNameShards(dir, trie.NameRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		_, werr := r.rewriteNameShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	if err != nil {
+		return err
+	}
+	_, err = trie.MergeNameShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
 	return err
 }
 
-// writeTokenShards commits the cached token slot set bound to the given checkpoint
-// state. Callers sit at a durability boundary: after a range's rows have joined
-// the set and its checkpoint saved, or after a reconcile committed the seeded
-// coverage. Only the slots the set marks dirty are re-committed; the rest keep
-// the files already on disk.
-func (r *Runner) writeTokenShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.tokenShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
-	if err != nil {
-		return nil, fmt.Errorf("write token shards: %w", err)
+// mergeNameShards folds this range's directory rows into the position-global
+// layout, re-packing chunks from the first changed one and skipping chunk files
+// whose bytes are unchanged; writer state that cannot vouch for the chunks on
+// disk falls back to one full rewrite over verified coverage.
+func (r *Runner) mergeNameShards(rows []trie.NamePointer, height int64, tipHash string) (*trie.NameShardsManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	m, err := trie.MergeNameShards(dir, rows, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		ranges, rerr := scan.VerifiedRanges(r.cfg.Store.Dir)
+		if rerr != nil {
+			return nil, fmt.Errorf("verified ranges: %w", rerr)
+		}
+		return r.rewriteNameShards(height, tipHash, ranges)
 	}
-	r.log.Info("token shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	if err != nil {
+		return nil, fmt.Errorf("merge name shards: %w", err)
+	}
+	r.log.Info("name shards written", zap.Int("rows", m.Count), zap.Int("chunks", m.Chunks), zap.Int64("height", m.Height))
 	return m, nil
 }
 
-// writeChannelShards commits the cached slot set bound to the given checkpoint
-// state. Callers sit at a durability boundary: after a range's rows have joined
-// the set and its checkpoint saved, or after a reconcile committed the seeded
-// coverage. Only the slots the set marks dirty are re-committed; the rest keep
-// the files already on disk.
-func (r *Runner) writeChannelShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.channelShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
+// rewriteNameShards rebuilds the name directory over verified coverage. It is one
+// path that holds the whole event log in memory, and only when writer state cannot
+// vouch for the chunks on disk; callers release it as soon as the rewrite lands.
+func (r *Runner) rewriteNameShards(height int64, tipHash string, ranges []scan.Range) (*trie.NameShardsManifest, error) {
+	r.log.Warn("name shard state unusable; rewriting from verified coverage")
+	events, err := r.coverageEvents(ranges)
 	if err != nil {
-		return nil, fmt.Errorf("write channel shards: %w", err)
+		return nil, err
 	}
-	r.log.Info("channel shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
-	return m, nil
-}
-
-// writeNameShards commits the cached name row set bound to the given checkpoint state.
-// Callers sit at a durability boundary: after a range's rows have joined the set and
-// its checkpoint saved, or after a reconcile committed the seeded coverage. The layout
-// is position-global, so the commit re-packs the directory and skips only chunk files
-// whose bytes are unchanged.
-func (r *Runner) writeNameShards(height int64, tipHash string) (*trie.NameShardsManifest, error) {
-	m, err := r.nameShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteNameShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write name shards: %w", err)
 	}
@@ -1187,9 +1549,14 @@ func (r *Runner) writeNameShards(height int64, tipHash string) (*trie.NameShards
 	return m, nil
 }
 
-// reconcileURIShards commits the seeded uri view when the on-disk state is missing or
-// bound to a different checkpoint, mirroring the other views: the rebuild derives from
-// the verified coverage already accumulated in r.events.
+// reconcileURIShards makes the sharded uri view match the checkpoint on disk
+// before the loop starts. When it is bound it is left as-is; when it is missing
+// or stale every verified range streams through the merge entry point one at a
+// time -- existing slot files are read back verified, refolded under the invariant
+// the set applies, and rewritten -- then an empty fold rebinds the manifest.
+// Writer state that cannot vouch for the slots on disk falls back to one full
+// rewrite over verified coverage. A cold start has neither state nor coverage to
+// reconcile against; its first range write produces the shards.
 func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
 	if len(ranges) == 0 || r.cp == nil {
 		return nil
@@ -1198,19 +1565,55 @@ func (r *Runner) reconcileURIShards(ranges []scan.Range) error {
 	if trie.UriShardsBound(dir, r.cp.Height, r.cp.TrieHeight, r.cp.Hash) {
 		return nil
 	}
-	r.log.Warn("uri view state unusable; rebuilding from verified coverage")
+	r.log.Warn("uri shards state unusable; rebuilding from verified coverage")
 
 	last := ranges[len(ranges)-1]
-	_, err := r.writeURIShards(last.To, last.Manifest.TipHash)
+	err := r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
+		_, merr := trie.MergeURIShards(dir, trie.URIRowsFrom(ev), rg.To, int64(r.ct.Height()), rg.Manifest.TipHash)
+		return merr
+	})
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		_, werr := r.rewriteURIShards(last.To, last.Manifest.TipHash, ranges)
+		return werr
+	}
+	if err != nil {
+		return err
+	}
+	_, err = trie.MergeURIShards(dir, nil, last.To, int64(r.ct.Height()), last.Manifest.TipHash)
 	return err
 }
 
-// writeURIShards commits the cached uri slot set bound to the given checkpoint state.
-// Callers sit at a durability boundary: after a range's rows have joined the set and its
-// checkpoint saved, or after a reconcile committed the seeded coverage. Only the slots
-// the set marks dirty are re-committed; the rest keep the files already on disk.
-func (r *Runner) writeURIShards(height int64, tipHash string) (*trie.ShardManifest, error) {
-	m, err := r.uriShards.Write(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
+// mergeURIShards folds this range's uri pointer rows into the slots they touch;
+// writer state that cannot vouch for the slots on disk falls back to one full
+// rewrite over verified coverage.
+func (r *Runner) mergeURIShards(rows []trie.UriPointer, height int64, tipHash string) (*trie.ShardManifest, error) {
+	dir := trie.Dir(r.cfg.Store.Dir)
+	m, err := trie.MergeURIShards(dir, rows, height, int64(r.ct.Height()), tipHash)
+	if errors.Is(err, trie.ErrShardStateUnusable) {
+		ranges, rerr := scan.VerifiedRanges(r.cfg.Store.Dir)
+		if rerr != nil {
+			return nil, fmt.Errorf("verified ranges: %w", rerr)
+		}
+		return r.rewriteURIShards(height, tipHash, ranges)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("merge uri shards: %w", err)
+	}
+	r.log.Info("uri shards written", zap.Int("rows", m.Count), zap.Int("slots", m.Slots), zap.Int64("height", m.Height))
+	return m, nil
+}
+
+// rewriteURIShards rebuilds the sharded uri view over verified coverage. It is
+// the one path that holds the whole event log in memory, and only when shard state
+// cannot vouch for the slots on disk; callers release it as soon as the rewrite
+// lands.
+func (r *Runner) rewriteURIShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
+	r.log.Warn("uri shard state unusable; rewriting from verified coverage")
+	events, err := r.coverageEvents(ranges)
+	if err != nil {
+		return nil, err
+	}
+	m, err := trie.WriteURIShards(trie.Dir(r.cfg.Store.Dir), events, height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write uri shards: %w", err)
 	}
