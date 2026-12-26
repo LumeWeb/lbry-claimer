@@ -316,6 +316,15 @@ func MergeNameShards(dir string, rows []NamePointer, height, trieHeight int64, t
 	}
 
 	if len(rows) == 0 {
+		// Rebinding a checkpoint over chunks that are not on disk would declare a
+		// bound view readers cannot resolve; refuse so the caller falls back to a
+		// full rewrite over verified coverage, as the shard views do.
+		prev := loadNameShardState(v.state)
+		for file := range prev {
+			if _, err := os.Stat(filepath.Join(v.shardDir, file)); err != nil {
+				return nil, fmt.Errorf("%w: recorded name shard %q is missing", ErrShardStateUnusable, file)
+			}
+		}
 		if md, err := os.ReadFile(v.manifest); err == nil {
 			var m NameShardsManifest
 			if json.Unmarshal(md, &m) == nil && m.Format == NameShardsFormat && m.Chunks >= 0 {
