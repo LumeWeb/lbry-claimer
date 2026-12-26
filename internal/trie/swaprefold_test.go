@@ -46,3 +46,37 @@ func TestSwapRefoldMovesStagedArtifactsIntoPlace(t *testing.T) {
 		t.Errorf("lookup after swap = %+v, want one row for alpha", got)
 	}
 }
+
+// TestSwapRefoldClearsStaleAside pins that an aside left by an earlier
+// interrupted swap does not block a later one: the previous generation is cleared
+// before the live directory moves, so the rename never meets a populated target.
+func TestSwapRefoldClearsStaleAside(t *testing.T) {
+	live := t.TempDir()
+	staged := StagingDir(live, "name")
+	rows := []NamePointer{{Name: "alpha", ClaimID: "c1", Height: 1}}
+	if _, err := MergeNameShards(staged, rows, 1, 0, "tip-a"); err != nil {
+		t.Fatalf("stage fold: %v", err)
+	}
+
+	v := nameShardView(live)
+	if err := os.MkdirAll(filepath.Join(v.shardDir+".old", "stale"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v.shardDir+".old", "stale", "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SwapRefold("name", staged, live); err != nil {
+		t.Fatalf("swap over a stale aside: %v", err)
+	}
+	got, err := LookupNames(live, "al")
+	if err != nil {
+		t.Fatalf("lookup after swap: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "alpha" {
+		t.Errorf("lookup after swap = %+v, want one row for alpha", got)
+	}
+	if _, err := os.Stat(v.shardDir + ".old"); !os.IsNotExist(err) {
+		t.Errorf("stale aside still present after the swap: %v", err)
+	}
+}

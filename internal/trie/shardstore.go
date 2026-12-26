@@ -779,14 +779,21 @@ func writeFileAtomic(path string, data []byte, tempPattern string) error {
 // the swap lands; the daemon removes the root before staging and after the swap.
 func StagingDir(dir, view string) string { return filepath.Join(dir, view+".refold-staging") }
 
-// SwapRefold moves a staged refold into the live position: the slot directory
-// goes first, then the writer state, then the manifest last, so a bound manifest
-// never precedes the slots it vouches for by more than the rename itself. The
-// previous slot directory is moved aside and removed once the staged one is in
-// place; a staged fold with no occupied slots removes the live directory instead.
+// SwapRefold moves a staged refold into the live position and keeps the previous
+// artifacts aside until every rename lands, so a failure restores what readers
+// were using instead of leaving a manifest bound to slots that are not there.
+// The slot directory moves first into its aside name, then the writer state, then
+// the manifest last; only after all three land is the previous generation removed.
+// A stale aside from an earlier interrupted swap is cleared before the move, so
+// one crash cannot block every later refold. A staged fold with no occupied slots
+// removes the live directory instead of staging one in.
 func SwapRefold(view, stagedRoot, liveDir string) error {
 	s := newShardScheme(view)
 	stagedShard, liveShard := filepath.Join(stagedRoot, s.dirName), filepath.Join(liveDir, s.dirName)
+	asideShard := liveShard + ".old"
+	liveState, liveManifest := filepath.Join(liveDir, s.stateName), filepath.Join(liveDir, s.manifestName)
+	stagedState, stagedManifest := filepath.Join(stagedRoot, s.stateName), filepath.Join(stagedRoot, s.manifestName)
+
 	if _, err := os.Stat(stagedShard); err != nil {
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("stat staged %s shards: %w", view, err)
@@ -794,30 +801,65 @@ func SwapRefold(view, stagedRoot, liveDir string) error {
 		if err := os.RemoveAll(liveShard); err != nil {
 			return fmt.Errorf("remove live %s shards: %w", view, err)
 		}
-	} else {
-		aside := liveShard + ".old"
-		if _, err := os.Stat(liveShard); err == nil {
-			if err := os.Rename(liveShard, aside); err != nil {
-				return fmt.Errorf("move aside %s shards: %w", view, err)
+		for _, p := range []string{liveState, liveManifest} {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove %s: %w", filepath.Base(p), err)
 			}
 		}
-		if err := os.Rename(stagedShard, liveShard); err != nil {
-			return fmt.Errorf("stage in %s shards: %w", view, err)
-		}
-		if err := os.RemoveAll(aside); err != nil {
-			return fmt.Errorf("remove previous %s shards: %w", view, err)
+		return nil
+	}
+
+	if err := os.RemoveAll(asideShard); err != nil {
+		return fmt.Errorf("clear previous %s shards aside: %w", view, err)
+	}
+	if _, err := os.Stat(liveShard); err == nil {
+		if err := os.Rename(liveShard, asideShard); err != nil {
+			return fmt.Errorf("move aside %s shards: %w", view, err)
 		}
 	}
-	for _, pair := range [][2]string{
-		{filepath.Join(stagedRoot, s.stateName), filepath.Join(liveDir, s.stateName)},
-		{filepath.Join(stagedRoot, s.manifestName), filepath.Join(liveDir, s.manifestName)},
-	} {
+
+	// restore puts back what readers were using before this swap began.
+	restore := func() error {
+		os.RemoveAll(liveShard)
+		if _, err := os.Stat(asideShard); err == nil {
+			if rerr := os.Rename(asideShard, liveShard); rerr != nil {
+				return fmt.Errorf("restore %s shards: %w", view, rerr)
+			}
+		}
+		for _, old := range []string{liveState + ".old", liveManifest + ".old"} {
+			if _, err := os.Stat(old); err == nil {
+				os.Rename(old, strings.TrimSuffix(old, ".old"))
+			}
+		}
+		return nil
+	}
+	fail := func(err error) error {
+		if rerr := restore(); rerr != nil {
+			return fmt.Errorf("%w; restore failed: %v", err, rerr)
+		}
+		return err
+	}
+
+	if err := os.Rename(stagedShard, liveShard); err != nil {
+		return fail(fmt.Errorf("stage in %s shards: %w", view, err))
+	}
+	for _, pair := range [][2]string{{stagedState, liveState}, {stagedManifest, liveManifest}} {
 		if _, err := os.Stat(pair[0]); err != nil {
 			continue
 		}
-		if err := os.Rename(pair[0], pair[1]); err != nil {
-			return fmt.Errorf("stage in %s: %w", filepath.Base(pair[1]), err)
+		if _, err := os.Stat(pair[1]); err == nil {
+			if err := os.Rename(pair[1], pair[1]+".old"); err != nil {
+				return fail(fmt.Errorf("keep previous %s: %w", filepath.Base(pair[1]), err))
+			}
 		}
+		if err := os.Rename(pair[0], pair[1]); err != nil {
+			return fail(fmt.Errorf("stage in %s: %w", filepath.Base(pair[1]), err))
+		}
+	}
+
+	os.RemoveAll(asideShard)
+	for _, p := range []string{liveState + ".old", liveManifest + ".old"} {
+		os.Remove(p)
 	}
 	return nil
 }
