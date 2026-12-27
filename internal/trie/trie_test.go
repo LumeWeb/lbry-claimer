@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
+	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1445,5 +1448,105 @@ func TestAdoptNilUTXOsIsUsable(t *testing.T) {
 	}
 	if got := e.UTXOCount(); got != 0 {
 		t.Fatalf("unspent count = %d, want 0", got)
+	}
+}
+
+func TestCheckpointStreamRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := CheckpointPath(dir)
+	utxos := map[wire.OutPoint][]byte{}
+	for i := uint32(0); i < 50; i++ {
+		var op wire.OutPoint
+		// Every byte of the txid carries signal, including the high half: a record
+		// that keeps only part of it would decode to a different key.
+		for j := range op.Hash {
+			op.Hash[j] = byte(uint32(j)*7 + i)
+		}
+		op.Index = i
+		utxos[op] = []byte{byte(i + 1), byte(i + 2), byte(i + 3)}
+	}
+	if err := SaveCheckpointUTXOs(path, 1234, 5678, "tiphash", utxos); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := LoadCheckpoint(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got.Height != 1234 || got.TrieHeight != 5678 || got.Hash != "tiphash" {
+		t.Fatalf("header = (%d, %d, %q), want (1234, 5678, tiphash)", got.Height, got.TrieHeight, got.Hash)
+	}
+	if len(got.UTXOs) != len(utxos) {
+		t.Fatalf("entries = %d, want %d", len(got.UTXOs), len(utxos))
+	}
+	for op, want := range utxos {
+		gotScript, ok := got.UTXOs[op]
+		if !ok {
+			t.Fatalf("outpoint %s missing from the loaded set", op)
+		}
+		if string(gotScript) != string(want) {
+			t.Fatalf("script for %s = %x, want %x", op, gotScript, want)
+		}
+	}
+}
+
+func TestCheckpointLegacyGobStillLoads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), checkpointName)
+	utxos := map[wire.OutPoint][]byte{}
+	var op wire.OutPoint
+	op.Index = 7
+	utxos[op] = []byte("legacy")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := gob.NewEncoder(f).Encode(Checkpoint{Height: 9, TrieHeight: 3, Hash: "old", UTXOs: utxos}); err != nil {
+		_ = f.Close()
+		t.Fatalf("encode: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	got, err := LoadCheckpoint(path)
+	if err != nil {
+		t.Fatalf("load legacy checkpoint: %v", err)
+	}
+	if got.Height != 9 || got.Hash != "old" || len(got.UTXOs) != 1 {
+		t.Fatalf("legacy decode = (%d, %q, %d entries), want (9, old, 1)", got.Height, got.Hash, len(got.UTXOs))
+	}
+}
+
+func TestCheckpointRejectsOversizedRecordLength(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("CLCKPT1\x00")
+	for _, v := range []int64{7, 3} {
+		if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {
+			t.Fatalf("write header: %v", err)
+		}
+	}
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(4)); err != nil {
+		t.Fatalf("write hash length: %v", err)
+	}
+	buf.WriteString("hash")
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(0xFFFFFFFF)); err != nil {
+		t.Fatalf("write script length: %v", err)
+	}
+	buf.Write(make([]byte, recSize)) // the outpoint a record claims
+	buf.WriteString("tail")
+
+	path := filepath.Join(t.TempDir(), checkpointName)
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := LoadCheckpoint(path)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("load succeeded; want a truncated-record error")
+	}
+	grown := after.TotalAlloc - before.TotalAlloc
+	if grown > 8<<20 {
+		t.Fatalf("loaded a %d-byte length by allocating %d bytes; want growth bounded by the file", 0xFFFFFFFF, grown)
 	}
 }
