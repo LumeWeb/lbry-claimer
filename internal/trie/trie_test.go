@@ -1436,3 +1436,14 @@ func TestCheckpointStreamedMatchesCopied(t *testing.T) {
 		t.Fatalf("AdoptUTXOs copied instead of sharing: %v", got)
 	}
 }
+
+func TestAdoptNilUTXOsIsUsable(t *testing.T) {
+	e := NewExtractor()
+	e.AdoptUTXOs(nil)
+	if e.UnspentUTXOs() == nil {
+		t.Fatal("adopted set is nil; want an empty writable map")
+	}
+	if got := e.UTXOCount(); got != 0 {
+		t.Fatalf("unspent count = %d, want 0", got)
+	}
+}

@@ -729,7 +729,8 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 				reason = fmt.Sprintf("rewind claim trie: %v", err)
 			} else {
 				ext := trie.NewExtractor()
-				ext.LoadUTXOs(cp.UTXOs)
+				ext.AdoptUTXOs(cp.UTXOs)
+				cp.UTXOs = nil
 				r.ct, r.ext, r.cp = ct, ext, cp
 				return nil
 			}
@@ -743,7 +744,8 @@ func (r *Runner) openTrie(ctx context.Context, ranges []scan.Range) error {
 			reason = fmt.Sprintf("claimtrie height %d is behind checkpoint %d", h, cp.TrieHeight)
 		default:
 			ext := trie.NewExtractor()
-			ext.LoadUTXOs(cp.UTXOs)
+			ext.AdoptUTXOs(cp.UTXOs)
+			cp.UTXOs = nil
 			r.ct, r.ext, r.cp = ct, ext, cp
 			return nil
 		}
@@ -876,7 +878,8 @@ func (r *Runner) healTrie(ctx context.Context, dir, cpPath string, tail []scan.R
 		return fmt.Errorf("claimtrie height %d is behind checkpoint %d", ct.Height(), cp.TrieHeight)
 	}
 	ext := trie.NewExtractor()
-	ext.LoadUTXOs(cp.UTXOs)
+	ext.AdoptUTXOs(cp.UTXOs)
+	cp.UTXOs = nil
 	sc := scan.New(r.src)
 	sc.FetchConcurrency = int(r.cfg.Scan.FetchConcurrency)
 	sc.OnBlock = func(height int64, txs []*wire.MsgTx) error {

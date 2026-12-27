@@ -64,9 +64,16 @@ func SaveCheckpointUTXOs(path string, height, trieHeight int64, hash string, utx
 // encoding a checkpoint without copying every script.
 func (e *Extractor) UnspentUTXOs() map[wire.OutPoint][]byte { return e.utxos }
 
-// adoptUTXOs takes ownership of m without copying it. The caller must keep m
-// exclusively; the extractor mutates its set during scanning.
-func (e *Extractor) AdoptUTXOs(m map[wire.OutPoint][]byte) { e.utxos = m }
+// AdoptUTXOs takes ownership of m without copying it. The caller must keep m
+// exclusively; the extractor mutates its set during scanning. A nil map becomes
+// an empty one, because the first claim output written during scanning assigns
+// into it and a nil map would panic.
+func (e *Extractor) AdoptUTXOs(m map[wire.OutPoint][]byte) {
+	if m == nil {
+		m = make(map[wire.OutPoint][]byte)
+	}
+	e.utxos = m
+}
 
 func writeCheckpointFile(path string, cp Checkpoint) error {
 	dir := filepath.Dir(path)
