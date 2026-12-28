@@ -311,20 +311,16 @@ func (r *Runner) seed(ranges []scan.Range, next int64) error {
 			zap.Int64("to", topHeight), zap.Int("events", total))
 		return nil
 	}
-	// Stale or absent: rebuild from the seeded coverage. The log is re-read here
-	// rather than kept across the loop, so only this path holds it in memory, and
-	// only until the rewrite lands.
+	// Stale or absent: rebuild from the seeded coverage. Fold range by range
+	// through the index's incremental entry point, so this path never holds the
+	// whole event log.
 	var seeded []scan.Range
 	for _, rg := range ranges {
 		if rg.To < next {
 			seeded = append(seeded, rg)
 		}
 	}
-	coverage, err := r.coverageEvents(seeded)
-	if err != nil {
-		return err
-	}
-	return r.writeIndex(coverage)
+	return r.rebuildIndexViews(seeded)
 }
 
 // indexCurrent reports whether the on-disk index manifest already describes the
@@ -355,21 +351,46 @@ func indexCurrent(dir string, topHeight int64, events int) bool {
 	return true
 }
 
-// writeIndex exports the query views from the verified coverage. This is the one
-// path that holds the whole event log in memory, and only on the start-up rebuild
-// path: steady state folds each range into the index through Update instead, so no
-// coverage-sized slice outlives a range. Callers release the coverage as soon as
-// the build lands.
-func (r *Runner) writeIndex(events []chain.Event) error {
+// rebuildIndexViews rewrites the query views over verified ranges one range at a
+// time, so no path holds the whole event log. The cleared index directory makes the
+// first fold cold-build and later folds merge through index.Update; output is
+// byte-identical to index.Build over the same union. Index rows never serialize
+// chain.Event.Value (json:"-"), so refilling values would change nothing.
+func (r *Runner) rebuildIndexViews(ranges []scan.Range) error {
 	dir := index.Dir(r.cfg.Store.Dir)
-	m, err := index.Build(dir, events)
-	if err != nil {
-		return fmt.Errorf("write index: %w", err)
+	if len(ranges) == 0 {
+		// No coverage: the rewrite always wrote empty views and a zero-span
+		// manifest; keep that byte-for-byte. An empty log holds nothing.
+		m, err := index.Build(dir, nil)
+		if err != nil {
+			return fmt.Errorf("write index: %w", err)
+		}
+		r.log.Info("index written",
+			zap.Int("events", m.EventCount),
+			zap.Int64("from", m.From),
+			zap.Int64("to", m.To),
+			zap.String("dir", dir),
+		)
+		return nil
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clear index: %w", err)
+	}
+	var last *index.Manifest
+	if err := r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
+		m, uerr := index.Update(dir, ev)
+		if uerr != nil {
+			return fmt.Errorf("update index %s: %w", rg.Dir, uerr)
+		}
+		last = m
+		return nil
+	}); err != nil {
+		return err
 	}
 	r.log.Info("index written",
-		zap.Int("events", m.EventCount),
-		zap.Int64("from", m.From),
-		zap.Int64("to", m.To),
+		zap.Int("events", last.EventCount),
+		zap.Int64("from", last.From),
+		zap.Int64("to", last.To),
 		zap.String("dir", dir),
 	)
 	return nil
@@ -401,19 +422,15 @@ func (r *Runner) updateIndex(events []chain.Event) error {
 
 // rebuildIndex rewrites the query views over every verified range on disk. It is
 // the fallback for a fold that cannot vouch for the state behind it -- a view file
-// missing or tampered, or a manifest that disagrees with them -- and the one index
-// path that holds the whole event log in memory; callers release it as soon as the
-// rewrite lands.
+// missing or tampered, or a manifest that disagrees with them -- and it folds
+// range by range through the index's incremental entry point, so no path holds the
+// whole event log.
 func (r *Runner) rebuildIndex() error {
 	ranges, err := scan.VerifiedRanges(r.cfg.Store.Dir)
 	if err != nil {
 		return fmt.Errorf("verified ranges: %w", err)
 	}
-	coverage, err := r.coverageEvents(ranges)
-	if err != nil {
-		return err
-	}
-	return r.writeIndex(coverage)
+	return r.rebuildIndexViews(ranges)
 }
 
 // streamCoverage streams every verified range's events through fn one at a time,
@@ -436,25 +453,6 @@ func (r *Runner) streamCoverage(ranges []scan.Range, withValues bool, fn func(rg
 		}
 	}
 	return nil
-}
-
-// coverageEvents reads every verified range's events back from disk, refilling
-// each range's values. It is the fallback path only: legacy or corrupt writer
-// state needs a full rewrite over coverage, and that is the one place the whole
-// event log is held in memory. Callers release it as soon as the rewrite lands.
-func (r *Runner) coverageEvents(ranges []scan.Range) ([]chain.Event, error) {
-	var out []chain.Event
-	for _, rg := range ranges {
-		ev, err := scan.ReadEvents(rg.Dir)
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", rg.Dir, err)
-		}
-		if err := scan.FillEventValues(rg.Dir, ev); err != nil {
-			return nil, fmt.Errorf("fill values %s: %w", rg.Dir, err)
-		}
-		out = append(out, ev...)
-	}
-	return out, nil
 }
 
 // step writes every range from next up to the current tip, then waits.
@@ -954,17 +952,19 @@ func (r *Runner) reconcileWinners(ranges []scan.Range) error {
 	}
 	r.log.Warn("winners state unusable; rebuilding from verified coverage", zap.String("reason", reason))
 
+	// Stream the coverage one range at a time and keep only the compact result:
+	// the distinct-name set, from which the winners map is built below. No path
+	// holds more than one range's events plus that set.
 	names := make(map[string]struct{})
-	for _, rg := range ranges {
-		ev, rerr := scan.ReadEvents(rg.Dir)
-		if rerr != nil {
-			return fmt.Errorf("winners rebuild read %s: %w", rg.Dir, rerr)
-		}
+	if err := r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
 		for i := range ev {
 			if ev[i].Name != "" {
 				names[ev[i].Name] = struct{}{}
 			}
 		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("winners rebuild: %w", err)
 	}
 	height := r.ct.Height()
 	rebuilt := make(map[string]trie.Winner, len(names))
@@ -1138,7 +1138,8 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 		return merr
 	})
 	if errors.Is(err, trie.ErrShardStateUnusable) {
-		return r.refoldEntityShards(ranges)
+		_, rerr := r.refoldEntityShards(ranges, last.To, last.Manifest.TipHash)
+		return rerr
 	}
 	if err != nil {
 		return err
@@ -1151,19 +1152,24 @@ func (r *Runner) reconcileEntityShards(ranges []scan.Range) error {
 		if !errors.Is(err, trie.ErrShardStateUnusable) {
 			return err
 		}
-		return r.refoldEntityShards(ranges)
+		_, rerr := r.refoldEntityShards(ranges, last.To, last.Manifest.TipHash)
+		return rerr
 	}
 	return nil
 }
 
 // refoldEntityShards rebuilds the entity shard view from verified coverage in a
 // staging directory and swaps it into place, so readers keep resolving against
-// the bound view until the swap lands and no fold ever holds every event.
-func (r *Runner) refoldEntityShards(ranges []scan.Range) error {
+// the bound view until the swap lands and no fold ever holds every event. The
+// per-range folds bind the staged manifest as they go; a trailing empty fold
+// touches no slots and rebinds it to the (height, tipHash) pair the caller asked
+// for, and the swap moves that binding into the live position. The returned shard
+// manifest describes the swapped-in view.
+func (r *Runner) refoldEntityShards(ranges []scan.Range, height int64, tipHash string) (*trie.ShardManifest, error) {
 	dir := trie.Dir(r.cfg.Store.Dir)
 	staged := trie.StagingDir(dir, "entities")
 	if err := os.RemoveAll(staged); err != nil {
-		return fmt.Errorf("clear entity staging: %w", err)
+		return nil, fmt.Errorf("clear entity staging: %w", err)
 	}
 	err := r.streamCoverage(ranges, false, func(rg scan.Range, ev []chain.Event) error {
 		updates := trie.EntityUpdates(ev, r.entityOwners)
@@ -1171,12 +1177,19 @@ func (r *Runner) refoldEntityShards(ranges []scan.Range) error {
 		return merr
 	})
 	if err != nil {
-		return err
+		return nil, err
+	}
+	sm, err := trie.MergeEntityShards(staged, nil, r.winners, height, int64(r.ct.Height()), tipHash)
+	if err != nil {
+		return nil, err
 	}
 	if serr := trie.SwapRefold("entities", staged, dir); serr != nil {
-		return serr
+		return nil, serr
 	}
-	return os.RemoveAll(staged)
+	if err := os.RemoveAll(staged); err != nil {
+		return nil, err
+	}
+	return sm, nil
 }
 
 // reconcileEntities makes the entities file match the trie state on disk before
@@ -1220,20 +1233,20 @@ func (r *Runner) writeEntitiesFile(height int64, tipHash string) (*trie.Entities
 	return m, nil
 }
 
-// rewriteEntities rebuilds entities.jsonl over verified coverage. It is the one
-// path that holds the whole event log in memory, and only when shard state cannot
-// vouch for the slots on disk; callers release it as soon as the rewrite lands.
+// rewriteEntities rebuilds entities.jsonl over verified coverage one range at a
+// time, refolding the entity shard view through staging so the rewrite also repairs
+// the writer state whose absence triggered it. Output matches a whole-coverage
+// WriteEntities.
 func (r *Runner) rewriteEntities(height int64, tipHash string) (*trie.EntitiesManifest, error) {
 	r.log.Warn("entity shard state unusable; rewriting entities from verified coverage")
 	ranges, err := scan.VerifiedRanges(r.cfg.Store.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("verified ranges: %w", err)
 	}
-	events, err := r.coverageEvents(ranges)
-	if err != nil {
+	if _, err := r.refoldEntityShards(ranges, height, tipHash); err != nil {
 		return nil, err
 	}
-	m, err := trie.WriteEntities(trie.Dir(r.cfg.Store.Dir), events, r.winners, height, int64(r.ct.Height()), tipHash)
+	m, err := trie.WriteEntitiesFile(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, fmt.Errorf("write entities: %w", err)
 	}
@@ -1267,20 +1280,22 @@ func (r *Runner) mergeEntityViews(updates map[string]map[string][]chain.Event, h
 }
 
 // rewriteEntityViews rebuilds the entity view and its shard projection over
-// verified coverage. It is the one path that holds the whole event log in memory,
-// and only when shard state cannot vouch for the slots on disk; callers release
-// it as soon as the rewrite lands.
+// verified coverage. The shard view refolds through the staging directory range
+// by range and swaps into place, bound to the same checkpoint state; the flat file
+// then derives from those slots one slot at a time. No path holds the whole event
+// log, and both outputs match what a whole-coverage WriteEntityViews produces
+// (pinned by TestStreamedRebuildsMatchCoverageRewrites).
 func (r *Runner) rewriteEntityViews(height int64, tipHash string) (*trie.EntitiesManifest, *trie.ShardManifest, error) {
 	r.log.Warn("entity view state unusable; rewriting from verified coverage")
 	ranges, err := scan.VerifiedRanges(r.cfg.Store.Dir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("verified ranges: %w", err)
 	}
-	events, err := r.coverageEvents(ranges)
+	sm, err := r.refoldEntityShards(ranges, height, tipHash)
 	if err != nil {
 		return nil, nil, err
 	}
-	em, sm, err := trie.WriteEntityViews(trie.Dir(r.cfg.Store.Dir), events, r.winners, height, int64(r.ct.Height()), tipHash)
+	em, err := trie.WriteEntitiesFile(trie.Dir(r.cfg.Store.Dir), height, int64(r.ct.Height()), tipHash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("write entity views: %w", err)
 	}
@@ -1350,10 +1365,10 @@ func (r *Runner) mergeContentShards(rows []trie.ContentPointer, height int64, ti
 	return m, nil
 }
 
-// rewriteContentShards rebuilds the sharded content view over verified coverage.
-// It is the one path that holds the whole event log in memory, and only when
-// shard state cannot vouch for the slots on disk; callers release it as soon as
-// the rewrite lands.
+// rewriteContentShards rebuilds the sharded content view over verified coverage:
+// every range streams one at a time through the merge entry point into a staging
+// directory, an empty fold rebinds the manifest, and the swap moves it into place.
+// No path holds the whole event log.
 func (r *Runner) rewriteContentShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
 	r.log.Warn("content shard state unusable; refolding from verified coverage into staging")
 	dir := trie.Dir(r.cfg.Store.Dir)
@@ -1444,10 +1459,10 @@ func (r *Runner) mergeTokenShards(rows []trie.TokenPointer, height int64, tipHas
 	return m, nil
 }
 
-// rewriteTokenShards rebuilds the sharded token view over verified coverage. It
-// is the one path that holds the whole event log in memory, and only when shard
-// state cannot vouch for the slots on disk; callers release it as soon as the
-// rewrite lands.
+// rewriteTokenShards rebuilds the sharded token view over verified coverage:
+// every range streams one at a time through the merge entry point into a staging
+// directory, an empty fold rebinds the manifest, and the swap moves it into place.
+// No path holds the whole event log.
 func (r *Runner) rewriteTokenShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
 	r.log.Warn("token shard state unusable; refolding from verified coverage into staging")
 	dir := trie.Dir(r.cfg.Store.Dir)
@@ -1539,10 +1554,10 @@ func (r *Runner) mergeChannelShards(rows []trie.ChannelPointer, height int64, ti
 	return m, nil
 }
 
-// rewriteChannelShards rebuilds the sharded channel view over verified coverage.
-// It is the one path that holds the whole event log in memory, and only when
-// shard state cannot vouch for the slots on disk; callers release it as soon as
-// the rewrite lands.
+// rewriteChannelShards rebuilds the sharded channel view over verified coverage:
+// every range streams one at a time through the merge entry point into a staging
+// directory, an empty fold rebinds the manifest, and the swap moves it into place.
+// No path holds the whole event log.
 func (r *Runner) rewriteChannelShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
 	r.log.Warn("channel shard state unusable; refolding from verified coverage into staging")
 	dir := trie.Dir(r.cfg.Store.Dir)
@@ -1635,9 +1650,10 @@ func (r *Runner) mergeNameShards(rows []trie.NamePointer, height int64, tipHash 
 	return m, nil
 }
 
-// rewriteNameShards rebuilds the name directory over verified coverage. It is one
-// path that holds the whole event log in memory, and only when writer state cannot
-// vouch for the chunks on disk; callers release it as soon as the rewrite lands.
+// rewriteNameShards rebuilds the name directory over verified coverage: every
+// range streams one at a time through the merge entry point into a staging
+// directory, an empty fold rebinds the manifest, and the swap moves it into place.
+// No path holds the whole event log.
 func (r *Runner) rewriteNameShards(height int64, tipHash string, ranges []scan.Range) (*trie.NameShardsManifest, error) {
 	r.log.Warn("name shard state unusable; refolding from verified coverage into staging")
 	dir := trie.Dir(r.cfg.Store.Dir)
@@ -1731,10 +1747,10 @@ func (r *Runner) mergeURIShards(rows []trie.UriPointer, height int64, tipHash st
 	return m, nil
 }
 
-// rewriteURIShards rebuilds the sharded uri view over verified coverage. It is
-// the one path that holds the whole event log in memory, and only when shard state
-// cannot vouch for the slots on disk; callers release it as soon as the rewrite
-// lands.
+// rewriteURIShards rebuilds the sharded uri view over verified coverage: every
+// range streams one at a time through the merge entry point into a staging
+// directory, an empty fold rebinds the manifest, and the swap moves it into place.
+// No path holds the whole event log.
 func (r *Runner) rewriteURIShards(height int64, tipHash string, ranges []scan.Range) (*trie.ShardManifest, error) {
 	r.log.Warn("uri shard state unusable; refolding from verified coverage into staging")
 	dir := trie.Dir(r.cfg.Store.Dir)
