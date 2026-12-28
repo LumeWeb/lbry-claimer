@@ -2,7 +2,6 @@ package trie
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/binary"
 	"encoding/gob"
 	"errors"
@@ -209,11 +208,9 @@ func readCheckpointStream(r io.Reader) (*Checkpoint, bool, error) {
 		var op wire.OutPoint
 		copy(op.Hash[:], rec[:chainhash.HashSize])
 		op.Index = binary.LittleEndian.Uint32(rec[chainhash.HashSize:])
-		// Lengths come from disk: grow into the value as bytes arrive instead of
-		// trusting one and reserving up to 4 GiB for a corrupted record.
 		script, err := readLengthPrefixed(br, n)
 		if err != nil {
-			return nil, true, errors.New("truncated script")
+			return nil, true, fmt.Errorf("unspent script: %w", err)
 		}
 		cp.UTXOs[op] = script
 	}
@@ -245,16 +242,20 @@ func LoadCheckpoint(path string) (*Checkpoint, error) {
 	return &cp, nil
 }
 
-// readLengthPrefixed reads exactly n bytes, growing as they arrive so a corrupt
-// length cannot make the caller reserve memory the file never fills.
+// maxRecordBytes bounds one record's payload. Claim scripts are kilobytes; a
+// length beyond this bound is corruption, and refusing it keeps a bad file from
+// making the loader reserve memory the chain never holds.
+const maxRecordBytes = 4 << 20
+
+// readLengthPrefixed reads exactly n bytes into a buffer sized for them: growing
+// as bytes arrive would keep double the payload alive across every record.
 func readLengthPrefixed(r io.Reader, n uint32) ([]byte, error) {
-	var b bytes.Buffer
-	written, err := io.CopyN(&b, r, int64(n))
-	if err != nil {
+	if n > maxRecordBytes {
+		return nil, fmt.Errorf("record length %d exceeds %d bytes", n, maxRecordBytes)
+	}
+	out := make([]byte, n)
+	if _, err := io.ReadFull(r, out); err != nil {
 		return nil, err
 	}
-	if written != int64(n) {
-		return nil, io.ErrUnexpectedEOF
-	}
-	return b.Bytes(), nil
+	return out, nil
 }

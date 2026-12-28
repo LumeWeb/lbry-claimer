@@ -1550,3 +1550,36 @@ func TestCheckpointRejectsOversizedRecordLength(t *testing.T) {
 		t.Fatalf("loaded a %d-byte length by allocating %d bytes; want growth bounded by the file", 0xFFFFFFFF, grown)
 	}
 }
+
+func TestCheckpointLoadAllocatesPayloadSizedBuffers(t *testing.T) {
+	const entries = 20000
+	script := make([]byte, 800)
+	utxos := map[wire.OutPoint][]byte{}
+	for i := uint32(0); i < entries; i++ {
+		var op wire.OutPoint
+		for j := range op.Hash {
+			op.Hash[j] = byte(uint32(j)*7 + i)
+		}
+		op.Index = i
+		utxos[op] = script
+	}
+	path := filepath.Join(t.TempDir(), checkpointName)
+	if err := SaveCheckpointUTXOs(path, 1, 1, "h", utxos); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	payload := uint64(entries) * uint64(len(script))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	cp, err := LoadCheckpoint(path)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(cp.UTXOs) != entries {
+		t.Fatalf("entries = %d, want %d", len(cp.UTXOs), entries)
+	}
+	grown := after.TotalAlloc - before.TotalAlloc
+	if grown > payload*2 {
+		t.Fatalf("loaded %d payload bytes by allocating %d; doubling as bytes arrive retains several times the payload per record", payload, grown)
+	}
+}
