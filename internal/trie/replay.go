@@ -58,11 +58,11 @@ func Open(dataDir string) (ct *claimtrie.ClaimTrie, err error) {
 
 // undoEntry records one mutation of the unspent-output set so a failed range
 // can be rolled back exactly. added marks an output registered by this range;
-// a non-added entry carries the script of an output this range spent.
+// a non-added entry carries the identity this range spent.
 type undoEntry struct {
-	op     wire.OutPoint
-	script []byte
-	added  bool
+	op       wire.OutPoint
+	identity Unspent
+	added    bool
 }
 
 // Extractor turns blocks into the change set the claim trie consumes. It
@@ -72,7 +72,7 @@ type undoEntry struct {
 // the same height would silently skip spends whose outputs the failed attempt
 // already consumed from the map.
 type Extractor struct {
-	utxos      map[wire.OutPoint][]byte
+	utxos      map[wire.OutPoint]Unspent
 	undo       []undoEntry
 	recordUndo bool
 }
@@ -80,14 +80,14 @@ type Extractor struct {
 // NewExtractor returns an extractor with an empty unspent set. Its mutations
 // are recorded for rollback.
 func NewExtractor() *Extractor {
-	return &Extractor{utxos: make(map[wire.OutPoint][]byte), recordUndo: true}
+	return &Extractor{utxos: make(map[wire.OutPoint]Unspent), recordUndo: true}
 }
 
 // ForRebuild returns an extractor that does not record undo entries. A rebuild
 // never rolls back, and recording every mutation across the whole coverage
 // would accumulate without bound on a full chain.
 func ForRebuild() *Extractor {
-	return &Extractor{utxos: make(map[wire.OutPoint][]byte)}
+	return &Extractor{utxos: make(map[wire.OutPoint]Unspent)}
 }
 
 // UTXOCount is the number of unspent claim outputs tracked so far.
@@ -106,7 +106,7 @@ func (e *Extractor) Rollback() {
 		if u.added {
 			delete(e.utxos, u.op)
 		} else {
-			e.utxos[u.op] = u.script
+			e.utxos[u.op] = u.identity
 		}
 	}
 	e.undo = e.undo[:0]
@@ -114,8 +114,8 @@ func (e *Extractor) Rollback() {
 
 // ChangesForBlock mirrors lbcd's claimtrie chain converter, skipping claim
 // scripts that cannot be parsed instead of failing on them. Coinbase inputs
-// are skipped; claim outputs are recorded as unspent claim scripts. A spent
-// output whose script is unknown (created before the tracked coverage) is
+// are skipped; claim outputs are recorded as unspent identities. A spent
+// output whose identity is unknown (created before the tracked coverage) is
 // skipped, the same honesty gap the event log has for mid-history spends.
 func (e *Extractor) ChangesForBlock(txs []*wire.MsgTx) ([]change.Change, error) {
 	var changes []change.Change
@@ -126,32 +126,28 @@ func (e *Extractor) ChangesForBlock(txs []*wire.MsgTx) ([]change.Change, error) 
 
 		for _, txIn := range tx.TxIn {
 			prev := txIn.PreviousOutPoint
-			script, ok := e.utxos[prev]
+			id, ok := e.utxos[prev]
 			if !ok {
 				continue
 			}
-			cs, err := txscript.ExtractClaimScript(script)
-			if err != nil {
-				return nil, fmt.Errorf("spent claim script %s:%d: %w", prev.Hash, prev.Index, err)
-			}
 			delete(e.utxos, prev)
 			if e.recordUndo {
-				e.undo = append(e.undo, undoEntry{op: prev, script: script})
+				e.undo = append(e.undo, undoEntry{op: prev, identity: id})
 			}
 
 			chg := change.Change{
-				Name:     cs.Name,
+				Name:     id.Name,
 				OutPoint: prev,
 				Type:     change.SpendClaim,
 			}
-			switch cs.Opcode {
+			switch id.Opcode {
 			case txscript.OP_CLAIMNAME:
 				chg.ClaimID = change.NewClaimID(prev)
 			case txscript.OP_UPDATECLAIM:
-				copy(chg.ClaimID[:], cs.ClaimID)
+				chg.ClaimID = id.ClaimID
 			case txscript.OP_SUPPORTCLAIM:
 				chg.Type = change.SpendSupport
-				copy(chg.ClaimID[:], cs.ClaimID)
+				chg.ClaimID = id.ClaimID
 			}
 			changes = append(changes, chg)
 		}
@@ -168,7 +164,7 @@ func (e *Extractor) ChangesForBlock(txs []*wire.MsgTx) ([]change.Change, error) 
 			}
 
 			op := wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)}
-			e.utxos[op] = txOut.PkScript
+			e.utxos[op] = unspentIdentity(cs)
 			if e.recordUndo {
 				e.undo = append(e.undo, undoEntry{op: op, added: true})
 			}
@@ -236,6 +232,18 @@ func changeName(t change.ChangeType) string {
 	default:
 		return "Unknown"
 	}
+}
+
+// unspentIdentity keeps the fields a later spend reads back, with the name
+// copied out of the script it was parsed from.
+func unspentIdentity(cs *txscript.ClaimScript) Unspent {
+	id := Unspent{
+		Name:   make([]byte, len(cs.Name)),
+		Opcode: cs.Opcode,
+	}
+	copy(id.Name, cs.Name)
+	copy(id.ClaimID[:], cs.ClaimID)
+	return id
 }
 
 func isCoinbase(tx *wire.MsgTx) bool {

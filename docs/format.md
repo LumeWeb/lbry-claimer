@@ -70,10 +70,16 @@ ranges and the index, with a resume checkpoint inside. The directory does not pa
 as a range, so the range walk skips it.
 
 The trie is committed only after a range and its index are durable, and the
-checkpoint records the chain height and tip hash of the last verified range. A
-restart trusts state only when both match what is on disk. Missing or mismatched
-state is rebuilt by re-fetching every block of the verified coverage; a trie left
-ahead of its checkpoint by a crash is rewound with lbcd's `ResetHeight`.
+checkpoint records the chain height and tip hash of the last verified range. Its
+unspent set holds one identity per claim output — name, opcode, and claim id —
+not the output's script, and counts its records so an empty name cannot end the
+list. A file whose bytes outlast its counted records is refused rather than read.
+A checkpoint written before this record layout must be removed before a restart:
+the prefix does not distinguish it, so the daemon rebuilds from verified coverage
+only once the stale file is gone. A restart trusts state only when both match what is on disk. Missing or
+mismatched state is rebuilt by re-fetching every block of the verified coverage;
+a trie left ahead of its checkpoint by a crash is rewound with lbcd's
+`ResetHeight`.
 
 ## Shared rules for the derived views
 
