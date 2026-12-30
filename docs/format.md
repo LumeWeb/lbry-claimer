@@ -70,10 +70,14 @@ ranges and the index, with a resume checkpoint inside. The directory does not pa
 as a range, so the range walk skips it.
 
 The trie is committed only after a range and its index are durable, and the
-checkpoint records the chain height and tip hash of the last verified range. A
-restart trusts state only when both match what is on disk. Missing or mismatched
-state is rebuilt by re-fetching every block of the verified coverage; a trie left
-ahead of its checkpoint by a crash is rewound with lbcd's `ResetHeight`.
+checkpoint records the chain height and tip hash of the last verified range. Its
+unspent set holds one identity per claim output — name, opcode, and claim id —
+not the output's script. A checkpoint written in an earlier record layout is not
+read: it errors as unusable state, so the next start rebuilds it from verified
+coverage. A restart trusts state only when both match what is on disk. Missing or
+mismatched state is rebuilt by re-fetching every block of the verified coverage;
+a trie left ahead of its checkpoint by a crash is rewound with lbcd's
+`ResetHeight`.
 
 ## Shared rules for the derived views
 

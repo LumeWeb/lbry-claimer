@@ -3,7 +3,6 @@ package trie
 import (
 	"bufio"
 	"encoding/binary"
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/lbryio/lbcd/chaincfg/chainhash"
+	"github.com/lbryio/lbcd/claimtrie/change"
 	"github.com/lbryio/lbcd/wire"
 )
 
@@ -18,9 +18,10 @@ const (
 	checkpointName        = "checkpoint.gob"
 	checkpointTempPattern = ".claimer-checkpoint-*"
 
-	// checkpointStreamMagic opens a streamed checkpoint. A file without it is a
-	// gob checkpoint written by an earlier build, and still loads.
-	checkpointStreamMagic = "CLCKPT1\x00"
+	// checkpointStreamMagic opens a streamed checkpoint of unspent claim
+	// identities. Any other prefix is refused, so a v1 script-format file errors
+	// instead of decoding name records as outpoints.
+	checkpointStreamMagic = "CLCKPT2\x00"
 
 	// recSize is one outpoint on disk: the whole txid, then the output index.
 	recSize = chainhash.HashSize + 4
@@ -29,32 +30,38 @@ const (
 // CheckpointPath is where the resume checkpoint lives inside a trie directory.
 func CheckpointPath(dir string) string { return filepath.Join(dir, checkpointName) }
 
-// Checkpoint is the replay state that lbcd's trie does not keep in memory:
-// the unspent claim-output scripts. Height and TrieHeight record the chain
-// height of the last committed block and the trie's own counter, so a restart
-// can tell whether its state matches the ranges on disk and rewind when a
-// crash left the trie ahead. Hash binds the checkpoint to that last block.
+// Unspent is one retained claim output identity: what a later spend reads back
+// from the script it was registered with.
+type Unspent struct {
+	Name    []byte
+	Opcode  byte
+	ClaimID change.ClaimID
+}
+
+// Checkpoint is the replay state lbcd's trie does not keep in memory: the
+// unspent claim-output identities, bound to Height, TrieHeight and Hash so a
+// restart can tell whether its state matches the ranges on disk.
 type Checkpoint struct {
 	Height     int64
 	TrieHeight int64
 	Hash       string
-	UTXOs      map[wire.OutPoint][]byte
+	UTXOs      map[wire.OutPoint]Unspent
 }
 
-// ExportUTXOs returns a copy of the extractor's unspent claim-output scripts.
-func (e *Extractor) ExportUTXOs() map[wire.OutPoint][]byte {
-	out := make(map[wire.OutPoint][]byte, len(e.utxos))
-	for op, script := range e.utxos {
-		out[op] = append([]byte(nil), script...)
+// ExportUTXOs returns a copy of the extractor's unspent identities.
+func (e *Extractor) ExportUTXOs() map[wire.OutPoint]Unspent {
+	out := make(map[wire.OutPoint]Unspent, len(e.utxos))
+	for op, id := range e.utxos {
+		out[op] = id
 	}
 	return out
 }
 
-// LoadUTXOs replaces the extractor's unspent claim-output scripts.
-func (e *Extractor) LoadUTXOs(m map[wire.OutPoint][]byte) {
-	e.utxos = make(map[wire.OutPoint][]byte, len(m))
-	for op, script := range m {
-		e.utxos[op] = append([]byte(nil), script...)
+// LoadUTXOs replaces the extractor's unspent identities.
+func (e *Extractor) LoadUTXOs(m map[wire.OutPoint]Unspent) {
+	e.utxos = make(map[wire.OutPoint]Unspent, len(m))
+	for op, id := range m {
+		e.utxos[op] = id
 	}
 }
 
@@ -68,21 +75,21 @@ func SaveCheckpoint(path string, cp Checkpoint) error {
 
 // SaveCheckpointUTXOs writes a checkpoint whose unspent set is encoded from the
 // source map without copying it, for callers that hold the set exclusively.
-func SaveCheckpointUTXOs(path string, height, trieHeight int64, hash string, utxos map[wire.OutPoint][]byte) error {
+func SaveCheckpointUTXOs(path string, height, trieHeight int64, hash string, utxos map[wire.OutPoint]Unspent) error {
 	return writeCheckpointFile(path, Checkpoint{Height: height, TrieHeight: trieHeight, Hash: hash, UTXOs: utxos})
 }
 
-// unspent returns the extractor's unspent set for read-only use, such as
-// encoding a checkpoint without copying every script.
-func (e *Extractor) UnspentUTXOs() map[wire.OutPoint][]byte { return e.utxos }
+// UnspentUTXOs returns the extractor's unspent set for read-only use, such as
+// encoding a checkpoint without copying every identity.
+func (e *Extractor) UnspentUTXOs() map[wire.OutPoint]Unspent { return e.utxos }
 
 // AdoptUTXOs takes ownership of m without copying it. The caller must keep m
 // exclusively; the extractor mutates its set during scanning. A nil map becomes
 // an empty one, because the first claim output written during scanning assigns
 // into it and a nil map would panic.
-func (e *Extractor) AdoptUTXOs(m map[wire.OutPoint][]byte) {
+func (e *Extractor) AdoptUTXOs(m map[wire.OutPoint]Unspent) {
 	if m == nil {
-		m = make(map[wire.OutPoint][]byte)
+		m = make(map[wire.OutPoint]Unspent)
 	}
 	e.utxos = m
 }
@@ -142,8 +149,11 @@ func writeCheckpointStream(w *bufio.Writer, cp Checkpoint) error {
 		return err
 	}
 	var rec [recSize]byte
-	for op, script := range cp.UTXOs {
-		if err := binary.Write(w, binary.LittleEndian, uint32(len(script))); err != nil {
+	for op, id := range cp.UTXOs {
+		if err := binary.Write(w, binary.LittleEndian, uint32(len(id.Name))); err != nil {
+			return err
+		}
+		if _, err := w.Write(id.Name); err != nil {
 			return err
 		}
 		copy(rec[:chainhash.HashSize], op.Hash[:])
@@ -151,72 +161,81 @@ func writeCheckpointStream(w *bufio.Writer, cp Checkpoint) error {
 		if _, err := w.Write(rec[:]); err != nil {
 			return err
 		}
-		if _, err := w.Write(script); err != nil {
+		if err := w.WriteByte(id.Opcode); err != nil {
+			return err
+		}
+		if _, err := w.Write(id.ClaimID[:]); err != nil {
 			return err
 		}
 	}
 	return binary.Write(w, binary.LittleEndian, uint32(0))
 }
 
-// readCheckpointStream decodes a streamed checkpoint. It returns ok=false when
-// the file is not streamed, so the caller can fall back to gob.
-func readCheckpointStream(r io.Reader) (*Checkpoint, bool, error) {
+// readCheckpointStream decodes a streamed checkpoint. A file that does not open
+// with the identity-stream magic is refused rather than guessed at.
+func readCheckpointStream(r io.Reader) (*Checkpoint, error) {
 	br := bufio.NewReaderSize(r, 1<<20)
 	head := make([]byte, len(checkpointStreamMagic))
 	if _, err := io.ReadFull(br, head); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, false, nil
-		}
-		return nil, false, err
+		return nil, fmt.Errorf("read checkpoint format: %w", err)
 	}
 	if string(head) != checkpointStreamMagic {
-		return nil, false, nil
+		return nil, errors.New("checkpoint is not an identity stream; rebuild the trie state from verified coverage")
 	}
 	var cp Checkpoint
 	if err := binary.Read(br, binary.LittleEndian, &cp.Height); err != nil {
-		return nil, true, fmt.Errorf("read checkpoint height: %w", err)
+		return nil, fmt.Errorf("read checkpoint height: %w", err)
 	}
 	if err := binary.Read(br, binary.LittleEndian, &cp.TrieHeight); err != nil {
-		return nil, true, fmt.Errorf("read trie height: %w", err)
+		return nil, fmt.Errorf("read trie height: %w", err)
 	}
 	hashLen := make([]byte, 4)
 	if _, err := io.ReadFull(br, hashLen); err != nil {
-		return nil, true, fmt.Errorf("read hash length: %w", err)
+		return nil, fmt.Errorf("read hash length: %w", err)
 	}
 	hash, err := readLengthPrefixed(br, binary.LittleEndian.Uint32(hashLen))
 	if err != nil {
-		return nil, true, fmt.Errorf("read tip hash: %w", err)
+		return nil, fmt.Errorf("read tip hash: %w", err)
 	}
 	cp.Hash = string(hash)
-	cp.UTXOs = map[wire.OutPoint][]byte{}
+	cp.UTXOs = map[wire.OutPoint]Unspent{}
 	var rec [recSize]byte
 	lenBuf := make([]byte, 4)
 	for {
 		if _, err := io.ReadFull(br, lenBuf); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil, true, errors.New("truncated unspent record")
+				return nil, fmt.Errorf("truncated unspent record: %w", err)
 			}
-			return nil, true, err
+			return nil, err
 		}
 		n := binary.LittleEndian.Uint32(lenBuf)
 		if n == 0 {
-			return &cp, true, nil
+			return &cp, nil
+		}
+		name, err := readLengthPrefixed(br, n)
+		if err != nil {
+			return nil, fmt.Errorf("unspent name: %w", err)
 		}
 		if _, err := io.ReadFull(br, rec[:]); err != nil {
-			return nil, true, errors.New("truncated unspent outpoint")
+			return nil, fmt.Errorf("truncated unspent outpoint: %w", err)
 		}
 		var op wire.OutPoint
 		copy(op.Hash[:], rec[:chainhash.HashSize])
 		op.Index = binary.LittleEndian.Uint32(rec[chainhash.HashSize:])
-		script, err := readLengthPrefixed(br, n)
-		if err != nil {
-			return nil, true, fmt.Errorf("unspent script: %w", err)
+		id := Unspent{Name: name}
+		if err := binary.Read(br, binary.LittleEndian, &id.Opcode); err != nil {
+			return nil, fmt.Errorf("unspent opcode: %w", err)
 		}
-		cp.UTXOs[op] = script
+		if _, err := io.ReadFull(br, id.ClaimID[:]); err != nil {
+			return nil, fmt.Errorf("truncated unspent claim id: %w", err)
+		}
+		cp.UTXOs[op] = id
 	}
 }
 
-// LoadCheckpoint reads a checkpoint written by SaveCheckpoint.
+// LoadCheckpoint reads a checkpoint written by SaveCheckpoint. A checkpoint in an
+// older format errors instead of loading, so the daemon treats it as unusable
+// state and rebuilds.
 func LoadCheckpoint(path string) (*Checkpoint, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -224,26 +243,11 @@ func LoadCheckpoint(path string) (*Checkpoint, error) {
 	}
 	// Read-only handle: a close error cannot affect the decoded result.
 	defer func() { _ = f.Close() }()
-	if cp, streamed, err := readCheckpointStream(f); streamed {
-		if err != nil {
-			return nil, err
-		}
-		return cp, nil
-	} else if err != nil {
-		return nil, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	var cp Checkpoint
-	if err := gob.NewDecoder(f).Decode(&cp); err != nil {
-		return nil, fmt.Errorf("decode checkpoint: %w", err)
-	}
-	return &cp, nil
+	return readCheckpointStream(f)
 }
 
-// maxRecordBytes bounds one record's payload. Claim scripts are kilobytes; a
-// length beyond this bound is corruption, and refusing it keeps a bad file from
+// maxRecordBytes bounds one record's payload. A claim name is far below it; a
+// declared length above it is corruption, and refusing it keeps a bad file from
 // making the loader reserve memory the chain never holds.
 const maxRecordBytes = 4 << 20
 
