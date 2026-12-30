@@ -1606,6 +1606,9 @@ func TestCheckpointRejectsOversizedRecordLength(t *testing.T) {
 		t.Fatalf("write hash length: %v", err)
 	}
 	buf.WriteString("hash")
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(1)); err != nil {
+		t.Fatalf("write record count: %v", err)
+	}
 	if err := binary.Write(&buf, binary.LittleEndian, uint32(0xFFFFFFFF)); err != nil {
 		t.Fatalf("write name length: %v", err)
 	}
@@ -2286,6 +2289,9 @@ func TestCheckpointOneByteOverMaxRefuses(t *testing.T) {
 		t.Fatalf("write hash length: %v", err)
 	}
 	buf.WriteString("tip")
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(1)); err != nil {
+		t.Fatalf("write record count: %v", err)
+	}
 	if err := binary.Write(&buf, binary.LittleEndian, uint32(maxRecordBytes+1)); err != nil {
 		t.Fatalf("write name length: %v", err)
 	}
@@ -2348,6 +2354,40 @@ func TestCheckpointTruncatedMidRecordIsUnexpectedEOF(t *testing.T) {
 
 // writeIdentityFixture saves an identity checkpoint under a fixed header so a
 // test can cut the file at an exact byte.
+// TestCheckpointEmptyNameSurvivesRoundTrip pins that an unspent output whose name
+// is empty loads intact: a zero length prefix must not end the record list.
+func TestCheckpointEmptyNameSurvivesRoundTrip(t *testing.T) {
+	empty := wire.OutPoint{Hash: chainhash.Hash{1, 1}, Index: 0}
+	named := wire.OutPoint{Hash: chainhash.Hash{2, 2}, Index: 1}
+	last := wire.OutPoint{Hash: chainhash.Hash{3, 3}, Index: 2}
+	want := map[wire.OutPoint]Unspent{
+		empty: {Name: nil, Opcode: txscript.OP_CLAIMNAME, ClaimID: change.ClaimID{7}},
+		named: {Name: []byte("a-name"), Opcode: txscript.OP_UPDATECLAIM, ClaimID: change.ClaimID{8}},
+		last:  {Name: []byte("z-name"), Opcode: txscript.OP_SUPPORTCLAIM, ClaimID: change.ClaimID{9}},
+	}
+	path := CheckpointPath(t.TempDir())
+	if err := SaveCheckpointUTXOs(path, 4, 4, "tip", want); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := LoadCheckpoint(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(got.UTXOs) != len(want) {
+		t.Fatalf("loaded %d of %d unspent outputs; want every record", len(got.UTXOs), len(want))
+	}
+	for op, id := range want {
+		gotID, ok := got.UTXOs[op]
+		if !ok {
+			t.Fatalf("unspent output %s missing after a round trip; empty names must not end the records", op)
+		}
+		if string(gotID.Name) != string(id.Name) || gotID.Opcode != id.Opcode || gotID.ClaimID != id.ClaimID {
+			t.Fatalf("unspent output %s = name %q opcode %d claim id %x; want %q, %d, %x",
+				op, gotID.Name, gotID.Opcode, gotID.ClaimID[:], id.Name, id.Opcode, id.ClaimID[:])
+		}
+	}
+}
+
 func writeIdentityFixture(t *testing.T, path string, utxos map[wire.OutPoint]Unspent) {
 	t.Helper()
 	if err := SaveCheckpointUTXOs(path, 1, 1, "tip", utxos); err != nil {

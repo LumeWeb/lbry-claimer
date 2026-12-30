@@ -72,7 +72,8 @@ as a range, so the range walk skips it.
 The trie is committed only after a range and its index are durable, and the
 checkpoint records the chain height and tip hash of the last verified range. Its
 unspent set holds one identity per claim output — name, opcode, and claim id —
-not the output's script. A checkpoint written in an earlier record layout is not
+not the output's script, and counts its records so an empty name cannot end the
+list. A checkpoint written in an earlier record layout is not
 read: it errors as unusable state, so the next start rebuilds it from verified
 coverage. A restart trusts state only when both match what is on disk. Missing or
 mismatched state is rebuilt by re-fetching every block of the verified coverage;

@@ -148,6 +148,11 @@ func writeCheckpointStream(w *bufio.Writer, cp Checkpoint) error {
 	if _, err := w.WriteString(cp.Hash); err != nil {
 		return err
 	}
+	// An explicit count, not a zero terminator: an empty claim name has a zero
+	// length prefix, which would read as the end of the records.
+	if err := binary.Write(w, binary.LittleEndian, uint32(len(cp.UTXOs))); err != nil {
+		return err
+	}
 	var rec [recSize]byte
 	for op, id := range cp.UTXOs {
 		if err := binary.Write(w, binary.LittleEndian, uint32(len(id.Name))); err != nil {
@@ -168,7 +173,7 @@ func writeCheckpointStream(w *bufio.Writer, cp Checkpoint) error {
 			return err
 		}
 	}
-	return binary.Write(w, binary.LittleEndian, uint32(0))
+	return nil
 }
 
 // readCheckpointStream decodes a streamed checkpoint. A file that does not open
@@ -199,19 +204,18 @@ func readCheckpointStream(r io.Reader) (*Checkpoint, error) {
 	}
 	cp.Hash = string(hash)
 	cp.UTXOs = map[wire.OutPoint]Unspent{}
+	countLen := make([]byte, 4)
+	if _, err := io.ReadFull(br, countLen); err != nil {
+		return nil, fmt.Errorf("read unspent record count: %w", err)
+	}
+	count := binary.LittleEndian.Uint32(countLen)
 	var rec [recSize]byte
 	lenBuf := make([]byte, 4)
-	for {
+	for i := uint32(0); i < count; i++ {
 		if _, err := io.ReadFull(br, lenBuf); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil, fmt.Errorf("truncated unspent record: %w", err)
-			}
-			return nil, err
+			return nil, fmt.Errorf("read unspent name length: %w", err)
 		}
 		n := binary.LittleEndian.Uint32(lenBuf)
-		if n == 0 {
-			return &cp, nil
-		}
 		name, err := readLengthPrefixed(br, n)
 		if err != nil {
 			return nil, fmt.Errorf("unspent name: %w", err)
@@ -231,6 +235,7 @@ func readCheckpointStream(r io.Reader) (*Checkpoint, error) {
 		}
 		cp.UTXOs[op] = id
 	}
+	return &cp, nil
 }
 
 // LoadCheckpoint reads a checkpoint written by SaveCheckpoint. A checkpoint in an
