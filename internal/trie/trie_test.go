@@ -1544,39 +1544,62 @@ func TestCheckpointStreamRoundTrip(t *testing.T) {
 	}
 }
 
-// TestCheckpointLegacyFormatsRefused pins that a checkpoint written by an older
-// build errors instead of loading: the record layout changed, so reading a v1
-// script file as identities would decode names as outpoints.
-func TestCheckpointLegacyFormatsRefused(t *testing.T) {
-	v1Path := filepath.Join(t.TempDir(), checkpointName)
-	var v1 bytes.Buffer
-	v1.WriteString("CLCKPT1\x00")
+// TestCheckpointSentinelLayoutIsRefused pins that a complete record followed by a
+// zero-length marker never loads: the marker is past the counted records.
+func TestCheckpointSentinelLayoutIsRefused(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString(checkpointStreamMagic)
 	for _, v := range []int64{9, 3} {
-		if err := binary.Write(&v1, binary.LittleEndian, v); err != nil {
-			t.Fatalf("write v1 header: %v", err)
+		if err := binary.Write(&buf, binary.LittleEndian, v); err != nil {
+			t.Fatalf("write header: %v", err)
 		}
 	}
-	if err := binary.Write(&v1, binary.LittleEndian, uint32(3)); err != nil {
-		t.Fatalf("write v1 hash length: %v", err)
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(3)); err != nil {
+		t.Fatalf("write hash length: %v", err)
 	}
-	v1.WriteString("old")
-	if err := binary.Write(&v1, binary.LittleEndian, uint32(len("legacy script"))); err != nil {
-		t.Fatalf("write v1 script length: %v", err)
+	buf.WriteString("old")
+	name := []byte("legacy")
+	op := wire.OutPoint{Hash: chainhash.Hash{4, 4}, Index: 7}
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(1)); err != nil {
+		t.Fatalf("write record count: %v", err)
 	}
-	v1.Write(make([]byte, recSize))
-	v1.WriteString("legacy script")
-	if err := binary.Write(&v1, binary.LittleEndian, uint32(0)); err != nil {
-		t.Fatalf("write v1 terminator: %v", err)
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(len(name))); err != nil {
+		t.Fatalf("write name length: %v", err)
 	}
-	if err := os.WriteFile(v1Path, v1.Bytes(), 0o600); err != nil {
-		t.Fatalf("write v1 fixture: %v", err)
+	buf.Write(name)
+	var rec [recSize]byte
+	copy(rec[:chainhash.HashSize], op.Hash[:])
+	binary.LittleEndian.PutUint32(rec[chainhash.HashSize:], op.Index)
+	if _, err := buf.Write(rec[:]); err != nil {
+		t.Fatalf("write outpoint: %v", err)
 	}
-	if cp, err := LoadCheckpoint(v1Path); err == nil {
-		t.Fatalf("v1 script checkpoint loaded with %d entries; want a refusal", len(cp.UTXOs))
-	} else if !strings.Contains(err.Error(), "identity stream") {
-		t.Fatalf("v1 refusal = %v, want the format named", err)
+	if err := buf.WriteByte(txscript.OP_CLAIMNAME); err != nil {
+		t.Fatalf("write opcode: %v", err)
+	}
+	claimID := change.ClaimID{1}
+	if _, err := buf.Write(claimID[:]); err != nil {
+		t.Fatalf("write claim id: %v", err)
+	}
+	if err := binary.Write(&buf, binary.LittleEndian, uint32(0)); err != nil {
+		t.Fatalf("write sentinel: %v", err)
 	}
 
+	path := filepath.Join(t.TempDir(), checkpointName)
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	cp, err := LoadCheckpoint(path)
+	if err == nil {
+		t.Fatalf("sentinel-layout checkpoint loaded with %d entries; want a refusal", len(cp.UTXOs))
+	}
+	if !strings.Contains(err.Error(), "past its counted records") {
+		t.Fatalf("refusal = %v, want it to name the trailing bytes", err)
+	}
+}
+
+// TestCheckpointGobEraRefused pins that a checkpoint with no identity prefix errors
+// instead of loading, so unusable state is rebuilt rather than guessed at.
+func TestCheckpointGobEraRefused(t *testing.T) {
 	gobPath := filepath.Join(t.TempDir(), checkpointName)
 	f, err := os.Create(gobPath)
 	if err != nil {

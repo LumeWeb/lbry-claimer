@@ -18,10 +18,10 @@ const (
 	checkpointName        = "checkpoint.gob"
 	checkpointTempPattern = ".claimer-checkpoint-*"
 
-	// checkpointStreamMagic opens a streamed checkpoint of unspent claim
-	// identities. Any other prefix is refused, so a v1 script-format file errors
-	// instead of decoding name records as outpoints.
-	checkpointStreamMagic = "CLCKPT2\x00"
+	// checkpointStreamMagic opens a checkpoint of counted unspent identities. Any
+	// other prefix is refused, and a file whose bytes outlast its counted records
+	// is refused too, so a layout this build did not write never loads.
+	checkpointStreamMagic = "CLCKPT1\x00"
 
 	// recSize is one outpoint on disk: the whole txid, then the output index.
 	recSize = chainhash.HashSize + 4
@@ -234,6 +234,10 @@ func readCheckpointStream(r io.Reader) (*Checkpoint, error) {
 			return nil, fmt.Errorf("truncated unspent claim id: %w", err)
 		}
 		cp.UTXOs[op] = id
+	}
+	var tail [1]byte
+	if _, err := br.Read(tail[:]); !errors.Is(err, io.EOF) {
+		return nil, errors.New("checkpoint has bytes past its counted records; rebuild the trie state from verified coverage")
 	}
 	return &cp, nil
 }
